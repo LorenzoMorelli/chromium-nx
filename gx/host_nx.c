@@ -96,7 +96,14 @@
 void nx_thread_base_priority(Handle handle, s32 prio);   /* nx_host.c: the boost table */
 void nx_report_holds(void);   /* nx_host.c: who held the kernel's processor */
 #define AUDIO_PRIO 0x2D
-#define DRAWING_PRIO 0x31
+/* The drawing threads were put at 0x31 for a while: on Horizon a thread of
+ * a higher priority is never time-sliced against a lower one, and with the
+ * compositor and the GPU on it the page's own thread (0x3B) starved: a
+ * video that played on a page that stayed white, and stalled when its
+ * script could not feed it. They share the guest's priority again; what
+ * they needed was the kernel not held (the memory map, the holder's
+ * priority), not precedence over the page. */
+#define DRAWING_PRIO GUEST_PRIO
 
 static Mutex print_lock, mem_lock, screen_lock;
 static FILE *log_file;
