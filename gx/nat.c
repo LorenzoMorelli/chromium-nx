@@ -100,9 +100,18 @@ struct frame {
 	uint8_t data[FRAME_MAX];
 };
 
+#define TX_RING 128
+
 struct nat {
 	struct lkl_netdev dev;
 	pthread_mutex_t lock;
+	/* Frames from the kernel, to be dealt with on the poll thread: dealing
+	 * with one means calls to the host's sockets (each a round trip to the
+	 * console's network service), too slow for the kernel's context, which
+	 * holds its one processor meanwhile. */
+	struct frame tx[TX_RING];
+	unsigned tx_head, tx_tail;         /* taken from head, put at tail */
+	unsigned long tx_dropped;
 	struct frame *queue;               /* frames for the kernel */
 	int head, count;
 	int wake_fd;                       /* a UDP socket connected to itself */
@@ -698,8 +707,8 @@ static void arp_input(struct nat *nat, const uint8_t *frame, size_t len)
 static int nat_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 {
 	struct nat *nat = (struct nat *)nd;
-	uint8_t frame[FRAME_MAX], *ip = frame + 14;
-	size_t len = 0, total = 0, ihl, ip_len;
+	uint8_t frame[FRAME_MAX];
+	size_t len = 0, total = 0;
 
 	for (int i = 0; i < cnt; i++) {
 		size_t n = iov[i].iov_len;
@@ -713,7 +722,29 @@ static int nat_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 	if (len < 34 || total > sizeof(frame))
 		return total;
 
+	/* Into the ring for the poll thread, and a nudge if it was empty (it
+	 * may be waiting in poll()). Full: dropped, as a wire would. */
 	pthread_mutex_lock(&nat->lock);
+	if (nat->tx_tail - nat->tx_head < TX_RING) {
+		struct frame *slot = &nat->tx[nat->tx_tail % TX_RING];
+
+		memcpy(slot->data, frame, len);
+		slot->len = len;
+		if (nat->tx_tail++ == nat->tx_head)
+			wake(nat);
+	} else {
+		nat->tx_dropped++;
+	}
+	pthread_mutex_unlock(&nat->lock);
+	return total;
+}
+
+/* A frame from the kernel, on the poll thread, nat->lock held. */
+static void frame_from_guest(struct nat *nat, uint8_t *frame, size_t len)
+{
+	uint8_t *ip = frame + 14;
+	size_t ihl, ip_len;
+
 	if (get16(frame + 12) == 0x0806) {
 		arp_input(nat, frame, len);
 	} else if (get16(frame + 12) == 0x0800 && (ip[0] >> 4) == 4) {
@@ -727,10 +758,16 @@ static int nat_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 				udp_input(nat, get32(ip + 16), ip + ihl, ip_len - ihl);
 		}
 	}
-	if (nat->count)
-		wake(nat);
-	pthread_mutex_unlock(&nat->lock);
-	return total;
+}
+
+static void drain_tx(struct nat *nat)
+{
+	while (nat->tx_head != nat->tx_tail) {
+		struct frame *slot = &nat->tx[nat->tx_head % TX_RING];
+
+		frame_from_guest(nat, slot->data, slot->len);
+		nat->tx_head++;
+	}
 }
 
 static int nat_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
@@ -772,13 +809,18 @@ static int nat_poll(struct lkl_netdev *nd)
 
 	pthread_mutex_lock(&nat->lock);
 	for (;;) {
-		uint64_t now = now_ms();
+		uint64_t now;
 		int n = 0, ready;
 
 		if (nat->closing) {
 			pthread_mutex_unlock(&nat->lock);
 			return LKL_DEV_NET_POLL_HUP;
 		}
+		drain_tx(nat);
+		/* After the frames: a flow one of them just made has used = now
+		 * or later, and "now - used" taken earlier would wrap into an
+		 * age past UDP_IDLE_MS, closing it before it was ever polled. */
+		now = now_ms();
 		tcp_timers(nat, now);
 		udp_timers(nat, now);
 		if (nat->count) {
@@ -806,7 +848,7 @@ static int nat_poll(struct lkl_netdev *nd)
 		for (int i = 0; i < MAX_UDP; i++) {
 			struct udp_flow *f = &nat->udp[i];
 
-			if (f->fd >= 0 && now - f->used > UDP_IDLE_MS) {
+			if (f->fd >= 0 && now > f->used && now - f->used > UDP_IDLE_MS) {
 				close(f->fd);
 				f->fd = -1;
 			}

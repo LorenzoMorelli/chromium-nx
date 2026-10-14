@@ -17,7 +17,7 @@ CC=aarch64-linux-gnu-gcc
 CROSS_LIB=/usr/aarch64-linux-gnu/lib
 QEMU=qemu-aarch64-static
 SYSROOT=$OUT/sysroot
-TESTS="hello threads dl timers rawsvc"
+TESTS="hello threads dl timers rawsvc maps"
 NET_TESTS="net curl-http curl-https"
 ARM64_LD=/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
 

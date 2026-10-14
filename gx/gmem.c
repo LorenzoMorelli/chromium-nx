@@ -128,6 +128,23 @@ static struct shared shared[MAX_SHARED];
 static struct view views[MAX_VIEWS];
 static uint8_t *arena;
 static uint8_t page_state[ARENA_MAX_PAGES];
+/* A summary per SUMMARY_PAGES pages (4 MB): their one state when they are all
+ * in it, 0xff when they differ or it is not known. Every change to the pages
+ * goes through set_states(), which forgets the summaries it touches; the walk
+ * of /proc/self/maps brings them back as it goes, and skips what it knows.
+ * The reservations of V8 (tens of GB, all one state) are the bulk. */
+#define SUMMARY_PAGES 1024
+#define SUMMARY_MIXED 0xff
+static uint8_t summary[ARENA_MAX_PAGES / SUMMARY_PAGES];
+
+static void set_states(uint64_t first, uint8_t state, uint64_t n)
+{
+	if (!n)
+		return;
+	memset(&page_state[first], state, n);
+	memset(&summary[first / SUMMARY_PAGES], SUMMARY_MIXED,
+	       (first + n - 1) / SUMMARY_PAGES - first / SUMMARY_PAGES + 1);
+}
 /* Data units the host was asked for in one piece (commit_data()), and the
  * pages of data the guest has made inaccessible and given up since
  * (madvise): a unit all of whose pages are given up goes back to the host
@@ -191,7 +208,7 @@ int gmem_init(void)
 		uint64_t from = GX_PAGE_DOWN(hole), to = GX_PAGE_UP((uint64_t)hole + size);
 
 		if (in_arena(from, to - from))
-			memset(&page_state[page_of(from)], PG_USED | PG_HOLE, (to - from) / GX_PAGE);
+			set_states(page_of(from), PG_USED | PG_HOLE, (to - from) / GX_PAGE);
 	}
 	for (int i = 0; i < MAX_SLOTS; i++) {
 		uint64_t from = slot_start(i), len = 1UL << SLOT_SHIFT;
@@ -354,7 +371,7 @@ static void release(uint64_t addr, uint64_t len)
 	count_committed(-(int64_t)committed, 0);
 	if (committed)
 		host_decommit((void *)addr, len);
-	memset(&page_state[first], 0, n);
+	set_states(first, 0, n);
 	if (first < search_hint)
 		search_hint = first;
 }
@@ -370,7 +387,7 @@ static int commit(uint64_t addr, uint64_t len, int prot)
 		state |= PG_COMMITTED;
 		count_committed(len / GX_PAGE, page_of(addr) + len / GX_PAGE);
 	}
-	memset(&page_state[page_of(addr)], state, len / GX_PAGE);
+	set_states(page_of(addr), state, len / GX_PAGE);
 	return 0;
 }
 
@@ -453,7 +470,7 @@ int gmem_fault(uint64_t addr, int exec)
 			} else {
 				failed = host_commit(run, (q - p) * GX_PAGE, prot);
 				if (!failed) {
-					memset(&page_state[p], state | PG_COMMITTED, q - p);
+					set_states(p, state | PG_COMMITTED, q - p);
 					count_committed(q - p, q);
 				}
 			}
@@ -500,7 +517,7 @@ static int commit_data(uint64_t addr, uint64_t len, int prot)
 			/* All of it is there; the guest has what it asked for. */
 			renew_pages(page_of(unit), DATA_UNIT / GX_PAGE);
 			set_bit(unit_whole, page_of(unit) / (DATA_UNIT / GX_PAGE));
-			memset(&page_state[page_of(unit)], PG_USED | PG_COMMITTED, DATA_UNIT / GX_PAGE);
+			set_states(page_of(unit), PG_USED | PG_COMMITTED, DATA_UNIT / GX_PAGE);
 			count_committed(DATA_UNIT / GX_PAGE, page_of(unit) + DATA_UNIT / GX_PAGE);
 			continue;
 		}
@@ -525,12 +542,12 @@ static int commit_data(uint64_t addr, uint64_t len, int prot)
 			if (host_commit((void *)a, b - a, DATA_PROT))
 				return -1;
 			renew_pages(page_of(a), (b - a) / GX_PAGE);
-			memset(&page_state[page_of(a)], PG_USED | PG_COMMITTED, (b - a) / GX_PAGE);
+			set_states(page_of(a), PG_USED | PG_COMMITTED, (b - a) / GX_PAGE);
 			count_committed((b - a) / GX_PAGE, page_of(b));
 			a = b;
 		}
 	}
-	memset(&page_state[page_of(addr)], PG_USED | PG_COMMITTED | (prot & PG_PROT), len / GX_PAGE);
+	set_states(page_of(addr), PG_USED | PG_COMMITTED | (prot & PG_PROT), len / GX_PAGE);
 	return 0;
 }
 
@@ -782,7 +799,7 @@ static long read_file(int fd, uint64_t off, uint8_t *dst, uint64_t len)
 static void unmap_chunk(struct chunk *c, uint64_t base)
 {
 	host_shared_unmap(c->handle, (void *)base, c->size);
-	memset(&page_state[page_of(base)], 0, c->size / GX_PAGE);
+	set_states(page_of(base), 0, c->size / GX_PAGE);
 	if (page_of(base) < search_hint)
 		search_hint = page_of(base);
 }
@@ -814,7 +831,7 @@ static struct chunk *new_chunk(uint64_t size, int pooled)
 		host_shared_free(c->handle);
 		return NULL;
 	}
-	memset(&page_state[page_of(c->addr)], PG_USED | PG_COMMITTED | GX_PROT_READ | GX_PROT_WRITE,
+	set_states(page_of(c->addr), PG_USED | PG_COMMITTED | GX_PROT_READ | GX_PROT_WRITE,
 	       size / GX_PAGE);
 	count_committed(size / GX_PAGE, page_of(c->addr) + size / GX_PAGE);
 	if (++chunk_count > chunk_peak)
@@ -1144,7 +1161,7 @@ static long map_shared(uint64_t len, int prot, int fd, uint64_t off)
 			s->addr = find_free(s->size / GX_PAGE);
 			if (!s->addr || commit(s->addr, s->size, GX_PROT_READ | GX_PROT_WRITE))
 				return -GX_ENOMEM;
-			memset(&page_state[page_of(s->addr)],
+			set_states(page_of(s->addr),
 			       PG_USED | PG_COMMITTED | PG_COPY | GX_PROT_READ | GX_PROT_WRITE,
 			       s->size / GX_PAGE);
 		}
@@ -1174,7 +1191,7 @@ static long map_shared(uint64_t len, int prot, int fd, uint64_t off)
 		if (base && host_shared_map(s->chunk->handle, (void *)base, s->chunk->size, prot))
 			base = 0;
 		if (base)
-			memset(&page_state[page_of(base)],
+			set_states(page_of(base),
 			       PG_USED | PG_COMMITTED | PG_SHARED | (prot & PG_PROT),
 			       s->chunk->size / GX_PAGE);
 		v->addr = base + s->off + off;
@@ -1246,7 +1263,7 @@ static long do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, ui
 		/* Nothing of it is there until it is touched: see gmem_fault(). */
 		if (commit(addr, size, 0))
 			return -GX_ENOMEM;
-		memset(&page_state[page_of(addr)], PG_USED | WX_PROT, size / GX_PAGE);
+		set_states(page_of(addr), PG_USED | WX_PROT, size / GX_PAGE);
 		return (long)addr;
 	}
 	if (anonymous) {
@@ -1255,7 +1272,7 @@ static long do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, ui
 			if (host_commit((void *)addr, size, DATA_PROT))
 				return -GX_ENOMEM;
 			count_committed(size / GX_PAGE, page_of(addr) + size / GX_PAGE);
-			memset(&page_state[page_of(addr)], PG_USED | PG_COMMITTED | (prot & PG_PROT),
+			set_states(page_of(addr), PG_USED | PG_COMMITTED | (prot & PG_PROT),
 			       size / GX_PAGE);
 			return (long)addr;
 		}
@@ -1288,7 +1305,7 @@ static long do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, ui
 				release(addr, size);
 				return -GX_ENOMEM;
 			}
-			memset(&page_state[page_of(addr)],
+			set_states(page_of(addr),
 			       PG_USED | PG_COMMITTED | (prot & PG_PROT), size / GX_PAGE);
 		} else {
 			release(addr, size);
@@ -1366,7 +1383,7 @@ long gmem_mprotect(uint64_t addr, uint64_t len, int prot)
 		} else if ((prot & PG_PROT) == WX_PROT && !(page_state[p] & PG_SHARED)) {
 			/* The host's protection follows when the page is touched:
 			 * see gmem_fault(). */
-			memset(&page_state[p], PG_USED | WX_PROT | (page_state[p] & PG_COMMITTED), q - p);
+			set_states(p, PG_USED | WX_PROT | (page_state[p] & PG_COMMITTED), q - p);
 		} else if (!(page_state[p] & PG_COMMITTED)) {
 			if (!(prot & PG_PROT))
 				;   /* reserved it was, reserved it stays */
@@ -1379,7 +1396,7 @@ long gmem_mprotect(uint64_t addr, uint64_t len, int prot)
 			if (prot & PG_PROT)
 				for (uint64_t k = p; k < q; k++)
 					clear_bit(page_discarded, k);
-			memset(&page_state[p], PG_USED | PG_COMMITTED | (prot & PG_PROT), q - p);
+			set_states(p, PG_USED | PG_COMMITTED | (prot & PG_PROT), q - p);
 		} else {
 			/* Dropping all access keeps the contents: the guest may restore it. */
 			if (host_protect((void *)run_addr, (q - p) * GX_PAGE, prot)) {
@@ -1390,7 +1407,7 @@ long gmem_mprotect(uint64_t addr, uint64_t len, int prot)
 			} else {
 				/* Data made code is mapped anew by some hosts. */
 				renew_pages(p, q - p);
-				memset(&page_state[p], PG_USED | PG_COMMITTED | (prot & PG_PROT) |
+				set_states(p, PG_USED | PG_COMMITTED | (prot & PG_PROT) |
 				       (page_state[p] & PG_SHARED), q - p);
 			}
 		}
@@ -1423,7 +1440,7 @@ static void give_back_units(uint64_t first, uint64_t n)
 		if (host_decommit(arena + from * GX_PAGE, DATA_UNIT))
 			continue;
 		renew_pages(from, per_unit);
-		memset(&page_state[from], PG_USED, per_unit);
+		set_states(from, PG_USED, per_unit);
 		count_committed(-(int64_t)per_unit, 0);
 		units_given_back++;
 	}
@@ -1451,7 +1468,7 @@ long gmem_madvise(uint64_t addr, uint64_t len, int advice)
 		} else if (is_wx(state)) {
 			/* Not to be written to from here: it may be executable. */
 			host_decommit(arena + p * GX_PAGE, (q - p) * GX_PAGE);
-			memset(&page_state[p], PG_USED | WX_PROT, q - p);
+			set_states(p, PG_USED | WX_PROT, q - p);
 			count_committed(-(int64_t)(q - p), 0);
 		} else if ((state & GX_PROT_WRITE) ||
 			   (!(state & PG_PROT) && is_data((uint64_t)arena + p * GX_PAGE, 0))) {
@@ -1465,7 +1482,7 @@ long gmem_madvise(uint64_t addr, uint64_t len, int advice)
 					set_bit(page_discarded, k);
 		} else if (!(state & PG_PROT)) {
 			host_decommit(arena + p * GX_PAGE, (q - p) * GX_PAGE);
-			memset(&page_state[p], PG_USED, q - p);
+			set_states(p, PG_USED, q - p);
 			count_committed(-(int64_t)(q - p), 0);
 		}
 		p = q;
@@ -1497,7 +1514,7 @@ void gmem_set_brk(uint64_t start)
 	 * the program image. */
 	brk_start = find_free(BRK_SIZE / GX_PAGE);
 	if (brk_start)
-		memset(&page_state[page_of(brk_start)], PG_USED, BRK_SIZE / GX_PAGE);
+		set_states(page_of(brk_start), PG_USED, BRK_SIZE / GX_PAGE);
 	brk_cur = brk_start;
 	host_lock_release(lock);
 }
@@ -1514,7 +1531,7 @@ long gmem_brk(uint64_t addr)
 		} else {
 			if (new_top < old_top) {
 				host_decommit((void *)new_top, old_top - new_top);
-				memset(&page_state[page_of(new_top)], PG_USED,
+				set_states(page_of(new_top), PG_USED,
 				       (old_top - new_top) / GX_PAGE);
 			}
 			brk_cur = addr;
@@ -1544,9 +1561,34 @@ static uint64_t run_end(uint64_t p, uint64_t last)
 
 	while (q < last && (q & 7) && page_state[q] == s)
 		q++;
-	if (q < last && !(q & 7))
-		while (q + 8 <= last && *(const uint64_t *)&page_state[q] == word)
-			q += 8;
+	if (q < last && !(q & 7)) {
+		for (;;) {
+			/* At the start of a summarized block: known to be all s,
+			 * skip it; known to differ, stop at its first other page;
+			 * not known, scan it and remember what it was. */
+			if (!(q & (SUMMARY_PAGES - 1)) && q + SUMMARY_PAGES <= last) {
+				uint64_t c = q / SUMMARY_PAGES, e = q + SUMMARY_PAGES, w = q;
+
+				if (summary[c] == s) {
+					q = e;
+					continue;
+				}
+				while (w < e && *(const uint64_t *)&page_state[w] == word)
+					w += 8;
+				if (w == e) {
+					summary[c] = s;
+					q = e;
+					continue;
+				}
+				q = w;
+				break;
+			}
+			if (q + 8 <= last && *(const uint64_t *)&page_state[q] == word)
+				q += 8;
+			else
+				break;
+		}
+	}
 	while (q < last && page_state[q] == s)
 		q++;
 	return q;
