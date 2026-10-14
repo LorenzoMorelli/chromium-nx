@@ -351,20 +351,6 @@ void nx_thread_base_priority(Handle handle, s32 prio)
 	mutexUnlock(&boost_lock);
 }
 
-/* And what it is at, with the boosts: for the report. */
-s32 nx_thread_base_priority_of(Handle handle)
-{
-	int i;
-	s32 prio = -1;
-
-	mutexLock(&boost_lock);
-	i = boost_slot(handle);
-	if (i >= 0)
-		prio = boosted[i].base;
-	mutexUnlock(&boost_lock);
-	return prio;
-}
-
 /*
  * gx: how long the kernel's processor is held, and by what: the holder's
  * system call (gx's record of the thread, gx.h) when it lets go, the

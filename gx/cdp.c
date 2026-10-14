@@ -64,11 +64,12 @@ static const char page_script[] =
 	"W.set(Function.prototype.toString,T.call(T));"
 	"function nat(g,f){W.set(g,T.call(f));Object.defineProperty(g,'name',{value:f.name});return g}"
 	/* Nor anything taller than the screen: every picture is copied out of
-	 * the decoder and into the GPU, for nothing if it is then shrunk. Nor
+	 * the decoder and into the GPU, for nothing if it is then shrunk (1080
+	 * lines when the console is docked and draws at 1080, not before). Nor
 	 * more than 30 pictures a second: the screen shows about 45, and a
 	 * video at 60 drops some of them all the time. */
-	"function tall(t){var m=/height=(\\d+)/.exec(t),r=/framerate=([\\d.]+)/.exec(t);"
-	"return m&&+m[1]>720||r&&+r[1]>30}"
+	"function tall(t,h){var m=/height=(\\d+)/.exec(t),r=/framerate=([\\d.]+)/.exec(t);"
+	"return m&&+m[1]>(h||720)||r&&+r[1]>30}"
 	"function not(o,f){var g=o&&o[f];if(g)o[f]=nat(function(t){return no.test(t)||tall(t)?"
 	"(f=='canPlayType'?'':false):g.apply(this,arguments)},g)}"
 	"not(window.MediaSource,'isTypeSupported');not(window.ManagedMediaSource,'isTypeSupported');"
@@ -80,11 +81,13 @@ static const char page_script[] =
 	"return di.apply(this,arguments)},di)"
 	/* And the same for video that is encrypted: a site with DRM asks for
 	 * the formats it would use with requestMediaKeySystemAccess, which
-	 * gets them with the others taken out, and refuses if none is left. */
+	 * gets them with the others taken out, and refuses if none is left.
+	 * There the limit is 720 lines whatever the screen: that video is
+	 * decoded by the CDM itself, on the processor, not by the hardware. */
 	";var ka=navigator.requestMediaKeySystemAccess;"
 	"if(ka)navigator.requestMediaKeySystemAccess=nat(function(k,cs){var l=[].slice.call(cs||[]).map(function(c){"
 	"var v=c.videoCapabilities;if(!v||!v.length)return c;"
-	"v=v.filter(function(x){return!no.test(x.contentType||'')&&!tall(x.contentType||'')});"
+	"v=v.filter(function(x){return!no.test(x.contentType||'')&&!tall(x.contentType||'',720)});"
 	"return v.length?Object.assign({},c,{videoCapabilities:v}):null}).filter(Boolean);"
 	"return l.length?ka.call(this,k,l):Promise.reject(new DOMException('Unsupported keySystem or supportedConfigurations.','NotSupportedError'))},ka)"
 	"})()";

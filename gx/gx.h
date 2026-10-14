@@ -158,6 +158,11 @@ void gx_set_cpus(int count);
  * 0 when index is past the last. */
 void *host_reserve(size_t *len);
 int host_reserved_hole(int index, void **addr, size_t *len);
+/* Whether the host's kernel has something of its own in a range the guest
+ * holds as free (Horizon puts the thread-local pages of new threads at
+ * addresses of its choosing, anywhere): the first such piece, clipped to the
+ * range. Those pages become holes of the arena. */
+int host_occupied_in(void *addr, size_t len, void **from, size_t *piece);
 int host_commit(void *addr, size_t len, int prot);   /* zero-filled */
 int host_protect(void *addr, size_t len, int prot);
 int host_decommit(void *addr, size_t len);

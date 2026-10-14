@@ -82,6 +82,8 @@
  * homebrew runs as an applet and the whole heap is a few hundred megabytes. */
 #define HEAP_KEPT (384UL << 20)
 #define HEAP_KEPT_SMALL (48UL << 20)
+static void pin_tls_pages(void);   /* before the arena is chosen: below */
+static void say_occupant(const char *what, void *addr, size_t len, Result rc);
 #define POOL_WORTH_IT (192UL << 20)
 /* Host functions called for the guest (the GL driver) run on these too. */
 #define MAIN_STACK (4UL << 20)
@@ -99,7 +101,6 @@
 void nx_thread_base_priority(Handle handle, s32 prio);   /* nx_host.c: the boost table */
 void nx_thread_register(Handle handle, s32 base);        /* nx_host.c: a thread made at that priority */
 void nx_thread_forget(Handle handle);                    /* nx_host.c: its handle is about to be closed */
-s32 nx_thread_base_priority_of(Handle handle);
 void nx_thread_working(Handle handle, int working);        /* nx_host.c: the host's work on a guest thread */
 void nx_kernel_owner(char *out, size_t room);              /* nx_host.c: who holds the kernel's processor now */
 void nx_report_holds(void);   /* nx_host.c: who held the kernel's processor */
@@ -137,6 +138,15 @@ void nx_report_holds(void);   /* nx_host.c: who held the kernel's processor */
  * ready but a long task of its (the GPU's) holds only its own core. The
  * page's thread stays where it is (see below). */
 #define DISPLAY_PRIO 0x3A
+/* Run 61: the page's script thread one step above the guest (0x3A, with
+ * the drawing at 0x39), as the browser asks: WORSE (gaps of 625-827 ms at
+ * the video's start against 535, and 212-236 after against 66-68). Its
+ * tasks of 100-190 ms then held a core unsliced, and what the drawing
+ * waits for besides the page is at the guest's priority still: the Media
+ * thread that hands the pictures over, the tile workers, the sound's
+ * feeders. Those fell behind the page instead of sharing with it. So the
+ * page's thread stays sliced among the workers. */
+#define PAGE_PRIO GUEST_PRIO
 /* Run 55 (the kernel's hand-over mended, its holds down to 19 ms): the
  * hitches were still there, and at each one the drawing threads were asleep
  * with the kernel free, while 3-5 of the browser's pool workers (page-load
@@ -470,6 +480,7 @@ void *host_reserve(size_t *len)
 	size_t size = 0, kept = HEAP_KEPT;
 	void *addr;
 
+	pin_tls_pages();
 	find_spans();
 	choose_window(*len);
 	if (!span_count)
@@ -668,7 +679,7 @@ int host_commit(void *addr, size_t len, int prot)
 		rc = svcMapProcessCodeMemory(self, (u64)addr + done * GX_PAGE,
 					     (u64)(pool + src * GX_PAGE), run * GX_PAGE);
 		if (R_FAILED(rc)) {
-			host_log("gx: map of %p failed (%#x)\n", (uint8_t *)addr + done * GX_PAGE, rc);
+			say_occupant("mapping guest memory", (uint8_t *)addr + done * GX_PAGE, run * GX_PAGE, rc);
 			pool_give(src, run);
 			ret = -1;
 			break;
@@ -745,6 +756,127 @@ int host_shared_new(size_t len)
 	return slot;
 }
 
+/*
+ * What the kernel has in a range of the arena that gmem holds as free. The
+ * kernel maps the thread-local page of every sixteenth thread where it
+ * likes within the address space, at random (ASLR), the arena included, and
+ * tells nobody: run 63 had the shared memory of the browser's raster refused
+ * 595 times at the one address gmem kept choosing (0xd401: not free), with
+ * the page white and the video flashing green for want of it.
+ */
+int host_occupied_in(void *addr, size_t len, void **from, size_t *piece)
+{
+	u64 at = (u64)addr, end = at + len;
+
+	while (at < end) {
+		MemoryInfo info;
+		u32 page_info;
+
+		if (R_FAILED(svcQueryMemory(&info, &page_info, at)) || !info.size)
+			return 0;
+		if (info.type != MemType_Unmapped) {
+			u64 to = info.addr + info.size < end ? info.addr + info.size : end;
+
+			*from = (void *)(info.addr > at ? info.addr : at);
+			*piece = to - (u64)*from;
+			return 1;
+		}
+		at = info.addr + info.size;
+	}
+	return 0;
+}
+
+static void say_occupant(const char *what, void *addr, size_t len, Result rc)
+{
+	static int said;
+	void *from = NULL;
+	size_t piece = 0;
+
+	if (said >= 4 || __atomic_fetch_add(&said, 1, __ATOMIC_SEQ_CST) >= 4)
+		return;
+	if (host_occupied_in(addr, len, &from, &piece)) {
+		MemoryInfo info = { 0 };
+		u32 page_info;
+
+		svcQueryMemory(&info, &page_info, (u64)from);
+		host_log("gx: %s at %p failed (%#x): the kernel has memory of type %#x there, %lu KB at %p\n",
+			 what, addr, rc, info.type, (unsigned long)(piece >> 10), from);
+	} else {
+		host_log("gx: %s at %p failed (%#x)\n", what, addr, rc);
+	}
+}
+
+/*
+ * The kernel keeps a page of thread-local storage for every sixteen
+ * threads, made when a thread needs a slot and none is free, at an address
+ * of its own choosing (see above). Made now, before the arena is chosen,
+ * they are holes of it: enough threads are started for eight pages, then
+ * all but one per page are let go. The one keeps its page; the free slots
+ * take the threads to come, and no page of the kernel's lands in the arena
+ * until there are more than a hundred more threads than at start.
+ */
+#define TLS_PIN_THREADS 128
+static struct {
+	Thread thread;
+	void *page;
+	int keep;
+} tls_pin[TLS_PIN_THREADS];
+static Mutex tls_pin_lock;
+static CondVar tls_pin_go, tls_pin_started;
+static int tls_pin_count, tls_pin_decided;
+
+static void tls_pin_thread(void *p)
+{
+	int i = (int)(uintptr_t)p;
+
+	mutexLock(&tls_pin_lock);
+	tls_pin[i].page = (void *)((u64)armGetTls() & ~(u64)0xfff);
+	tls_pin_count++;
+	condvarWakeAll(&tls_pin_started);
+	while (!tls_pin_decided)
+		condvarWait(&tls_pin_go, &tls_pin_lock);
+	while (tls_pin[i].keep)
+		condvarWait(&tls_pin_go, &tls_pin_lock);   /* for good */
+	mutexUnlock(&tls_pin_lock);
+}
+
+static void pin_tls_pages(void)
+{
+	int made = 0, pages = 0;
+
+	mutexInit(&tls_pin_lock);
+	condvarInit(&tls_pin_go);
+	condvarInit(&tls_pin_started);
+	for (int i = 0; i < TLS_PIN_THREADS; i++) {
+		if (R_FAILED(threadCreate(&tls_pin[i].thread, tls_pin_thread, (void *)(uintptr_t)i, NULL, 0x2000,
+					  GUEST_PRIO, -2)) ||
+		    R_FAILED(threadStart(&tls_pin[i].thread)))
+			break;
+		made++;
+	}
+	mutexLock(&tls_pin_lock);
+	while (tls_pin_count < made)
+		condvarWait(&tls_pin_started, &tls_pin_lock);
+	for (int i = 0; i < made; i++) {
+		int seen = 0;
+
+		for (int k = 0; k < i && !seen; k++)
+			seen = tls_pin[k].page == tls_pin[i].page;
+		tls_pin[i].keep = !seen;
+		pages += !seen;
+	}
+	tls_pin_decided = 1;
+	condvarWakeAll(&tls_pin_go);
+	mutexUnlock(&tls_pin_lock);
+	for (int i = 0; i < made; i++)
+		if (!tls_pin[i].keep) {
+			threadWaitForExit(&tls_pin[i].thread);
+			threadClose(&tls_pin[i].thread);
+		}
+	host_log("gx: %d pages of thread-local storage kept for the threads to come (%d threads started for them)\n",
+		 pages, made);
+}
+
 int host_shared_map(int handle, void *addr, size_t len, int prot)
 {
 	Result rc;
@@ -759,7 +891,7 @@ int host_shared_map(int handle, void *addr, size_t len, int prot)
 	mutexUnlock(&mem_lock);
 
 	if (R_FAILED(rc))
-		host_log("gx: cannot map shared memory at %p (%#x)\n", addr, rc);
+		say_occupant("mapping shared memory", addr, len, rc);
 	return R_FAILED(rc) ? -1 : 0;
 }
 
@@ -918,7 +1050,7 @@ void host_thread_named(uint64_t thread, const char *name)
 {
 	static const struct { const char *name; int prio; } named[] = {
 		{ "AudioThread", AUDIO_PRIO }, { "AudioOutputDevi", AUDIO_PRIO },
-		{ "Chrome_InProcRe", GUEST_PRIO },   /* the page's scripts: see DISPLAY_PRIO */
+		{ "Chrome_InProcRe", PAGE_PRIO },    /* the page's scripts: see PAGE_PRIO */
 		/* Run 59, second play (shaders long compiled): pictures decoded and
 		 * copied on time, the drawing threads all waiting, nothing on the
 		 * screen for 60-95 ms. Between Viz and the page's compositor the
@@ -929,21 +1061,12 @@ void host_thread_named(uint64_t thread, const char *name)
 		 * chain that was raised above it. */
 		{ "Chrome_IOThread", DISPLAY_PRIO }, { "Chrome_ChildIOT", DISPLAY_PRIO },
 	};
-	static int said;
-
 	for (size_t i = 0; i < sizeof(named) / sizeof(named[0]); i++)
 		if (!strcmp(name, named[i].name)) {
 			nx_thread_base_priority((Handle)thread, named[i].prio);
 			svcSetThreadPriority((Handle)thread, named[i].prio);
 			return;
 		}
-	/* One the browser asked a priority for before naming it: which. */
-	if (said < 16) {
-		s32 base = nx_thread_base_priority_of((Handle)thread);
-
-		if (base >= 0 && base != GUEST_PRIO && ++said)
-			host_log("gx: priority: %s is the thread at %#x\n", name, base);
-	}
 }
 
 
@@ -961,21 +1084,13 @@ void host_thread_drawing(void)
  * for the threads the picture depends on (its display-critical ones), -10
  * for the sound, 10 for background work. Below zero is done: above the
  * page's threads, the sound above those. Not above zero: the guest's
- * priority is the lowest there is here. The first few are logged, with the
- * thread's name if it has one yet. */
+ * priority is the lowest there is here. */
 void host_thread_nice(uint64_t thread, const char *name, int nice)
 {
-	static int said;
 	s32 prio = nice <= -10 ? AUDIO_PRIO : nice < 0 ? DISPLAY_PRIO : GUEST_PRIO;
 
 	if (name && !strcmp(name, "Chrome_InProcRe"))
-		prio = GUEST_PRIO;   /* see DISPLAY_PRIO */
-	if (nice && said < 40) {   /* the asks for nice 0 (the pool's workers, dozens) say nothing */
-		said++;
-		host_log("gx: priority: %s asks nice %d: %s\n", name && name[0] ? name : "a thread not yet named", nice,
-			 prio == AUDIO_PRIO ? "the sound's" : prio == DISPLAY_PRIO && DISPLAY_PRIO != GUEST_PRIO ? "above the page" :
-			 nice < 0 ? "asked above the page, left as it is" : "left as it is");
-	}
+		prio = PAGE_PRIO;   /* see PAGE_PRIO */
 	if (prio == GUEST_PRIO)
 		return;
 	nx_thread_base_priority((Handle)thread, prio);
@@ -1468,36 +1583,6 @@ static EGLSurface window_surface = EGL_NO_SURFACE;
 
 static volatile unsigned gl_swaps;
 
-/* The time the browser's GPU thread spends having shaders compiled and
- * programs linked (Mesa's compiler, at 1 GHz): run 58's hitches in the
- * first seconds of a video had that thread busy 50-140 ms at a time. */
-static u64 gl_compile_ns, gl_compile_longest_ns;
-static unsigned gl_compiles, gl_links;
-
-static void gl_compile_shader(GLuint shader)
-{
-	u64 started = armGetSystemTick(), took;
-
-	glCompileShader(shader);
-	took = armTicksToNs(armGetSystemTick() - started);
-	gl_compile_ns += took;
-	gl_compiles++;
-	if (took > gl_compile_longest_ns)
-		gl_compile_longest_ns = took;
-}
-
-static void gl_link_program(GLuint program)
-{
-	u64 started = armGetSystemTick(), took;
-
-	glLinkProgram(program);
-	took = armTicksToNs(armGetSystemTick() - started);
-	gl_compile_ns += took;
-	gl_links++;
-	if (took > gl_compile_longest_ns)
-		gl_compile_longest_ns = took;
-}
-
 /* A function of the EGL and GLES linked in, the real one, by its name. */
 static void *gl_raw(const char *name)
 {
@@ -1681,6 +1766,11 @@ static EGLBoolean gl_make_current(EGLDisplay dpy, EGLSurface draw, EGLSurface re
 			 eglGetError(), draw, context);
 	} else if (ret && context != EGL_NO_CONTEXT && !said) {
 		said = 1;
+		/* (This Mesa, 20.1 as devkitPro builds it, has no program binary
+		 * formats: the browser's cache on the profile's disk cannot keep
+		 * compiled programs, and the video's shaders, ~130, are compiled
+		 * again at every run, a second of this thread at the first video.
+		 * A Mesa with its disk cache would mend that.) */
 		host_log("gx: gl: %s, %s\n", (const char *)glGetString(GL_RENDERER),
 			 (const char *)glGetString(GL_VERSION));
 	}
@@ -1904,8 +1994,6 @@ void *host_symbol(const char *name)
 		{ "eglMakeCurrent", gl_make_current },
 		{ "glDebugMessageCallback", gl_debug_message_callback },
 		{ "glDebugMessageCallbackKHR", gl_debug_message_callback },
-		{ "glCompileShader", gl_compile_shader },
-		{ "glLinkProgram", gl_link_program },
 	};
 
 	if (!strcmp(name, "gx_audio_open"))
@@ -3919,13 +4007,6 @@ static void watchdog(void *arg)
 				 gl_spacing[0], gl_spacing[1], gl_spacing[2], gl_spacing[3], gl_spacing[4]);
 			memset(gl_spacing, 0, sizeof(gl_spacing));
 			swaps = gl_swaps;
-			if (gl_compiles || gl_links) {
-				host_log("gx: gl: %u shaders compiled, %u programs linked, %lu ms in all (%lu at most)\n",
-					 gl_compiles, gl_links, (unsigned long)(gl_compile_ns / 1000000),
-					 (unsigned long)(gl_compile_longest_ns / 1000000));
-				gl_compiles = gl_links = 0;
-				gl_compile_ns = gl_compile_longest_ns = 0;
-			}
 			gl_longest_gap_ns = 0;
 		}
 		/* The long part, every 30 s: the lines take time on the card,

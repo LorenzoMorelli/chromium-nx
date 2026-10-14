@@ -855,13 +855,23 @@ static struct chunk *new_chunk(uint64_t size, int pooled)
 			c = &chunks[i];
 	if (!c)
 		return NULL;
-	c->addr = find_chunk_place(size);
-	c->handle = c->addr ? host_shared_new(size) : -1;
-	if (c->handle < 0)
-		return NULL;
-	if (host_shared_map(c->handle, (void *)c->addr, size, GX_PROT_READ | GX_PROT_WRITE)) {
+	/* A place the host's kernel may have taken a page of without saying
+	 * (host_occupied_in): then that becomes a hole and another is tried. */
+	for (int tries = 0; ; tries++) {
+		void *from;
+		size_t piece;
+
+		c->addr = find_chunk_place(size);
+		c->handle = c->addr ? host_shared_new(size) : -1;
+		if (c->handle < 0)
+			return NULL;
+		if (!host_shared_map(c->handle, (void *)c->addr, size, GX_PROT_READ | GX_PROT_WRITE))
+			break;
 		host_shared_free(c->handle);
-		return NULL;
+		if (tries >= 8 || !host_occupied_in((void *)c->addr, size, &from, &piece))
+			return NULL;
+		set_states(page_of(GX_PAGE_DOWN(from)), PG_USED | PG_HOLE,
+			   (GX_PAGE_UP((uint64_t)from + piece) - GX_PAGE_DOWN(from)) / GX_PAGE);
 	}
 	set_states(page_of(c->addr), PG_USED | PG_COMMITTED | GX_PROT_READ | GX_PROT_WRITE,
 	       size / GX_PAGE);

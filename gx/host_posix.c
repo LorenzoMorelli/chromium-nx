@@ -57,6 +57,12 @@ static char *reserved;
 static size_t reserved_len;
 static void records_init(void);
 
+int host_occupied_in(void *addr, size_t len, void **from, size_t *piece)
+{
+	(void)addr; (void)len; (void)from; (void)piece;
+	return 0;   /* mmap keeps the kernel out of a reserved range */
+}
+
 /* None here, unless GX_HOLES asks for the kind the Switch has, to try them:
  * 4 GB taken out at 6 GB, and 30 GB at 40 GB. */
 int host_reserved_hole(int index, void **addr, size_t *len)
