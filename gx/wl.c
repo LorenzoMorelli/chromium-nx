@@ -20,6 +20,7 @@
 #include "gx.h"
 #include "cdp.h"
 #include "wl.h"
+#include "video.h"
 
 #define SOCKET_PATH "/run/wayland-0"
 #define KEYMAP_PATH "/usr/share/gx/keymap.xkb"
@@ -95,7 +96,6 @@ static char source_mime[8][48];
 static uint32_t source_mime_id[8];
 static uint32_t callbacks[MAX_CALLBACKS];
 static int callback_count;
-static uint64_t last_frame;
 static int frames, counted;
 static uint64_t count_since, present_ns;
 
@@ -500,24 +500,69 @@ static void keyboard_focus(void)
 		event(keyboard_id, 4, "uuuuu", serial++, 0, 0, 0, 0);
 }
 
-/* Tells the client it may draw the next frame, at the pace of the screen. */
+/* Tells the client it may draw the next frame, once per refresh of the screen
+ * and with the time of the refresh (host_vblank()): Chromium times its
+ * animations and chooses a video's pictures by these times, and a frame off
+ * the screen's beat is a picture shown twice or not at all. Where the host
+ * has no refreshes to go by, a grid of 60 a second on the clock. */
+static uint64_t callback_asked_at, grant_worst_ns;
+
+void wl_report(void)
+{
+	if (grant_worst_ns) {
+		host_log("gx: wayland: frames granted up to %lu ms after being asked for\n",
+			 (unsigned long)(grant_worst_ns / 1000000));
+		grant_worst_ns = 0;
+	}
+}
+
 static void frame_tick(uint64_t now)
 {
-	if (!callback_count || now - last_frame < FRAME_NS)
+	static uint64_t sent_for, sent_at;
+	uint64_t when, count = host_vblank(&when);
+
+	if (!callback_count)
 		return;
-	last_frame = now;
+	if (count != sent_for) {
+		/* A swap completed since the last frame was granted: the next
+		 * frame now, with the time of the refresh it completed at. */
+		sent_for = count;
+	} else if (now - sent_at >= FRAME_NS) {
+		/* Nothing was swapped since (the client had nothing to show, or
+		 * shows without swapping): on the clock, a refresh's time after
+		 * the last frame. */
+		when = now;
+	} else {
+		return;
+	}
+	sent_at = now;
+	if (callback_asked_at && now - callback_asked_at > grant_worst_ns)
+		grant_worst_ns = now - callback_asked_at;
 	for (int i = 0; i < callback_count; i++) {
-		event(callbacks[i], 0, "u", (uint32_t)(now / 1000000));   /* wl_callback.done */
+		event(callbacks[i], 0, "u", (uint32_t)(when / 1000000));   /* wl_callback.done */
 		event(1, 1, "u", callbacks[i]);
 	}
 	callback_count = 0;
+}
+
+/* How long the loop may wait before looking again, in ms: until the next
+ * refresh when a frame is asked for, and a little in any case (the user). */
+static int frame_wait(uint64_t now)
+{
+	uint64_t when, count = host_vblank(&when), next, left;
+
+	if (!callback_count)
+		return 4;
+	next = (count ? when : now) + FRAME_NS;
+	left = next > now ? next - now : 0;
+	return left / 1000000 < 1 ? 1 : left / 1000000 < 4 ? (int)(left / 1000000) : 4;
 }
 
 /* Leaving: see wl_close(). A browser run as one process closes its window at
  * once and then takes seconds to write things down, without ever ending:
  * with 2.5 s after the window was gone its cookies were not on the disk yet,
  * with 8 s in all they were. */
-#define CLOSE_NS 8000000000ULL
+#define CLOSE_NS 7000000000ULL   /* gx: within the ~15 s the system grants (appletLockExit) */
 
 static uint64_t closing_since;
 
@@ -670,10 +715,13 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 			o->pending = w[0];
 			o->attached = 1;
 		} else if (opcode == 3) {     /* frame */
-			if (callback_count < MAX_CALLBACKS)
+			if (callback_count < MAX_CALLBACKS) {
+				if (!callback_count)
+					callback_asked_at = host_now_ns();
 				callbacks[callback_count++] = w[0];
-			else
+			} else {
 				event(1, 1, "u", w[0]);
+			}
 		} else if (opcode == 6) {
 			commit(id);
 		}
@@ -1031,11 +1079,13 @@ static void input(const struct cdp_input *in, uint32_t ms)
 		}
 		/* A finger on the address: the keyboard, once the window has
 		 * made the address what keys go to. The page says when its own
-		 * text is touched (cdp.c); the window's has no one to say it,
-		 * but is always in the same place. */
+		 * text is touched, when asked (cdp.c); the window's has no one
+		 * to say it, but is always in the same place. */
 		if (touch_surface == main_surface && in->y >= address_top && in->y < address_bottom &&
 		    in->x >= address_left && in->x < address_right)
 			address_touched = host_now_ns();
+		else
+			cdp_touched();
 		break;
 	case CDP_BACK:
 	case CDP_RELOAD:
@@ -1276,6 +1326,7 @@ static void wl_thread(void *arg)
 		return;
 	}
 	host_log("gx: wayland: a client is here\n");
+	host_thread_drawing();
 	create(1, T_DISPLAY, 1);
 	for (;;) {
 		struct lkl_pollfd pfd = { .fd = client, .events = LKL_POLLIN };
@@ -1283,7 +1334,7 @@ static void wl_thread(void *arg)
 		uint64_t now;
 
 		/* Short waits: frames are paced and the user looked at in between. */
-		if (lkl_sys_poll(&pfd, 1, 4) > 0 && !receive())
+		if (lkl_sys_poll(&pfd, 1, frame_wait(host_now_ns())) > 0 && !receive())
 			break;
 		now = host_now_ns();
 		while (host_input(&in))
@@ -1307,6 +1358,7 @@ static void wl_thread(void *arg)
 			struct object *window = &objects[main_surface < MAX_OBJECTS ? main_surface : 0];
 
 			closing_since = now ? now : 1;
+			host_log("gx: wayland: closing: %s\n", window->toplevel ? "the window is told" : "the window has no toplevel yet");
 			if (window->toplevel)
 				event(window->toplevel, 1, "");   /* xdg_toplevel.close */
 		}

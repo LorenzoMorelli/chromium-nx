@@ -21,6 +21,8 @@
  * to the file when its last view goes, so that a later mapping finds it. On
  * a host without such memory, every view of a file is at the same address.
  */
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <lkl.h>
 #include "gx.h"
@@ -33,6 +35,20 @@
 #define ARENA_MAX_PAGES (GX_ARENA_SIZE / GX_PAGE)
 #define ARENA_MIN (1UL << 30)
 #define BRK_SIZE (256UL << 20)
+/* The largest mapping the guest gets where it lets gx choose. V8 asks for its
+ * sandbox (a terabyte and a guard of 4 GB) and halves what it asks until it
+ * fits: left alone, it stops at 132 GB, half the arena, and Widevine, which
+ * needs 32 GB in one piece, finds none. So past 16 GB only a power of two is
+ * given (Chromium's allocators ask for 16 and 32 GB, and cannot do without),
+ * and V8 settles for 12 GB, which fits between the holes of the Switch. */
+#define MAPPING_MAX (32UL << 30)
+#define MAPPING_ODD_MAX (16UL << 30)
+/* Places of 32 GB, aligned: what an allocator asking for 32 GB in one piece
+ * needs (Chromium's, and Widevine's own). The Switch's arena has holes, and
+ * only a few such places are whole; smaller mappings go elsewhere when they
+ * can, so as not to take one. */
+#define SLOT_SHIFT 35
+#define MAX_SLOTS 16
 
 #define PG_USED 0x80
 #define PG_COMMITTED 0x40
@@ -65,7 +81,12 @@
 struct image {
 	uint64_t start, end;
 	uint64_t pool, pool_end, pool_next;
+	char path[96];   /* the file it came from, for /proc/self/maps */
 };
+
+/* The paths of open files, for the images mapped from them (gsys.c tells). */
+#define MAX_FD_PATHS 1024
+static char fd_paths[MAX_FD_PATHS][96];
 
 /*
  * A piece of the host's shared memory. Hosts only map such a piece whole, and
@@ -107,8 +128,15 @@ static struct shared shared[MAX_SHARED];
 static struct view views[MAX_VIEWS];
 static uint8_t *arena;
 static uint8_t page_state[ARENA_MAX_PAGES];
+/* Data units the host was asked for in one piece (commit_data()), and the
+ * pages of data the guest has made inaccessible and given up since
+ * (madvise): a unit all of whose pages are given up goes back to the host
+ * whole (give_back_units()), which costs the host no new pieces. */
+static uint8_t unit_whole[ARENA_MAX_PAGES / (DATA_UNIT / GX_PAGE) / 8];
+static uint8_t page_discarded[ARENA_MAX_PAGES / 8];
 static uint64_t arena_size;    /* what the host could reserve */
 static uint64_t search_hint;
+static uint8_t slot_used[MAX_SLOTS];   /* by anything, or not all in the arena */
 static struct image images[MAX_IMAGES];
 static uint64_t brk_start, brk_cur;
 static struct host_lock *lock;
@@ -118,6 +146,33 @@ static inline int in_arena(uint64_t addr, uint64_t len)
 {
 	return addr >= (uint64_t)arena && len <= arena_size &&
 	       addr - (uint64_t)arena <= arena_size - len;
+}
+
+/* The first slot is the one the arena starts in. */
+static int slot_of(uint64_t addr)
+{
+	return (int)((addr >> SLOT_SHIFT) - ((uint64_t)arena >> SLOT_SHIFT));
+}
+
+static uint64_t slot_start(int i)
+{
+	return (((uint64_t)arena >> SLOT_SHIFT) + i) << SLOT_SHIFT;
+}
+
+/* The first whole slot that [addr, addr+len) touches, or -1. */
+static int whole_slot_in(uint64_t addr, uint64_t len)
+{
+	for (int i = slot_of(addr); i <= slot_of(addr + len - 1); i++)
+		if (i >= 0 && i < MAX_SLOTS && !slot_used[i])
+			return i;
+	return -1;
+}
+
+static void use_slots(uint64_t addr, uint64_t len)
+{
+	for (int i = slot_of(addr); i <= slot_of(addr + len - 1); i++)
+		if (i >= 0 && i < MAX_SLOTS)
+			slot_used[i] = 1;
 }
 
 int gmem_init(void)
@@ -138,34 +193,78 @@ int gmem_init(void)
 		if (in_arena(from, to - from))
 			memset(&page_state[page_of(from)], PG_USED | PG_HOLE, (to - from) / GX_PAGE);
 	}
+	for (int i = 0; i < MAX_SLOTS; i++) {
+		uint64_t from = slot_start(i), len = 1UL << SLOT_SHIFT;
+
+		slot_used[i] = !in_arena(from, len) ||
+			       memchr(&page_state[page_of(from)], PG_USED | PG_HOLE, len / GX_PAGE) != NULL;
+	}
 	lock = host_lock_new();
 	return 0;
 }
 
-/* Finds free pages at an address that is a multiple of align bytes. */
+/* Finds free pages at an address that is a multiple of align bytes: if it can,
+ * not in a whole slot unless it is one that is asked for. */
 static uint64_t find_free_aligned(uint64_t pages, uint64_t align)
 {
-	for (int pass = 0; pass < 2; pass++) {
-		uint64_t addr = (uint64_t)arena + (pass ? 0 : search_hint) * GX_PAGE;
+	int spare = align < (1UL << SLOT_SHIFT);
+
+	for (int pass = 0; pass < 2 + 2 * spare; pass++) {
+		int keep_slots = spare && pass < 2;
+		uint64_t addr = (uint64_t)arena + (pass % 2 ? 0 : search_hint) * GX_PAGE;
 
 		for (;;) {
 			uint64_t first, p;
+			int slot;
 
 			addr = (addr + align - 1) & ~(align - 1);
 			first = page_of(addr);
 			if (first >= (arena_size / GX_PAGE) || pages > (arena_size / GX_PAGE) - first)
 				break;
+			if (keep_slots && (slot = whole_slot_in(addr, pages * GX_PAGE)) >= 0) {
+				addr = slot_start(slot + 1);
+				continue;
+			}
 			for (p = first; p < first + pages && !(page_state[p] & PG_USED); p++)
 				;
 			if (p == first + pages) {
-				if (align == GX_PAGE)
+				if (align == GX_PAGE && keep_slots)
 					search_hint = p;
+				use_slots(addr, pages * GX_PAGE);
 				return addr;
 			}
 			addr = (uint64_t)arena + (p + 1) * GX_PAGE;
 		}
 	}
 	return 0;
+}
+
+/* When a large mapping finds no room: how full the arena is, a character per
+ * 4 GB of it from its start (. empty, 1 to 9 tenths used, # full, x holes). */
+static void report_no_room(uint64_t size)
+{
+	static int said;
+	char map[160];
+	uint64_t per = (4UL << 30) / GX_PAGE, pages = arena_size / GX_PAGE, used_all = 0;
+	int n = 0;
+
+	if (said++ >= 8)
+		return;
+	for (uint64_t from = 0; from < pages && n < (int)sizeof(map) - 1; from += per) {
+		uint64_t used = 0, holes = 0, to = from + per < pages ? from + per : pages;
+
+		for (uint64_t p = from; p < to; p++) {
+			used += !!(page_state[p] & PG_USED);
+			holes += !!(page_state[p] & PG_HOLE);
+		}
+		used_all += used;
+		map[n++] = holes ? 'x' : !used ? '.' : used == to - from ? '#' : '0' + used * 10 / (to - from);
+	}
+	map[n] = 0;
+	host_log("gx: no room for %lu MB of addresses: %lu of %lu GB used, arena at %p\n"
+		 "gx:   [%s]\n", (unsigned long)(size >> 20),
+		 (unsigned long)(used_all * GX_PAGE >> 30), (unsigned long)(arena_size >> 30),
+		 (void *)arena, map);
 }
 
 static uint64_t find_free(uint64_t pages)
@@ -192,6 +291,7 @@ static uint64_t find_free_anonymous(uint64_t size)
 static uint64_t committed_pages, committed_peak, top_page;
 static int chunk_count, chunk_peak;   /* pieces of the host's shared memory */
 static uint64_t wx_to_write, wx_to_exec;   /* see gmem_fault() */
+static uint64_t units_given_back;   /* see give_back_units() */
 
 static void count_committed(int64_t pages, uint64_t last_page)
 {
@@ -202,21 +302,52 @@ static void count_committed(int64_t pages, uint64_t last_page)
 		top_page = last_page;
 }
 
+/* For the report: how often the map was asked for, and the longest it took
+ * (lock in hand: every change to the memory waits meanwhile). */
+static uint64_t maps_reads, maps_worst_ns;
+
 void gmem_report(void)
 {
 	host_log("gx: guest memory: %lu MB committed at most, %lu MB at exit, %lu MB of addresses, "
 		 "%d pieces of shared memory at most\n",
 		 (unsigned long)(committed_peak >> 8), (unsigned long)(committed_pages >> 8),
 		 (unsigned long)(top_page >> 8), chunk_peak);
+	if (units_given_back)
+		host_log("gx: %lu MB of data given back whole\n", (unsigned long)units_given_back * (DATA_UNIT >> 20));
 	if (wx_to_write || wx_to_exec)
 		host_log("gx: compiled code: made writable %lu times, executable %lu times\n",
 			 (unsigned long)wx_to_write, (unsigned long)wx_to_exec);
+	if (maps_reads) {
+		host_log("gx: memory map: read %lu times, the longest took %lu ms\n",
+			 (unsigned long)maps_reads, (unsigned long)(maps_worst_ns / 1000000));
+		maps_reads = maps_worst_ns = 0;
+	}
+}
+
+static int bit(const uint8_t *map, uint64_t i) { return map[i / 8] >> (i % 8) & 1; }
+static void set_bit(uint8_t *map, uint64_t i) { map[i / 8] |= 1 << (i % 8); }
+static void clear_bit(uint8_t *map, uint64_t i) { map[i / 8] &= ~(1 << (i % 8)); }
+
+/* Pages that are something new: not given up, and a unit they are part of
+ * no longer what the host was given in one piece. */
+static void renew_pages(uint64_t first, uint64_t n)
+{
+	const uint64_t per_unit = DATA_UNIT / GX_PAGE;
+
+	if (!n)
+		return;
+	for (uint64_t p = first; p < first + n; p++)
+		clear_bit(page_discarded, p);
+	for (uint64_t u = first / per_unit; u <= (first + n - 1) / per_unit; u++)
+		clear_bit(unit_whole, u);
 }
 
 static void release(uint64_t addr, uint64_t len)
 {
 	uint64_t first = page_of(addr), n = len / GX_PAGE;
 	uint64_t committed = 0;
+
+	renew_pages(first, n);
 
 	for (uint64_t p = first; p < first + n; p++)
 		committed += !!(page_state[p] & PG_COMMITTED);
@@ -235,6 +366,7 @@ static int commit(uint64_t addr, uint64_t len, int prot)
 	if (prot & PG_PROT) {
 		if (host_commit((void *)addr, len, prot))
 			return -1;
+		renew_pages(page_of(addr), len / GX_PAGE);
 		state |= PG_COMMITTED;
 		count_committed(len / GX_PAGE, page_of(addr) + len / GX_PAGE);
 	}
@@ -270,6 +402,25 @@ static int is_wx(uint8_t state)
 int gmem_page_state(uint64_t addr)
 {
 	return arena && in_arena(addr, 1) ? page_state[page_of(addr)] : -1;
+}
+
+/* And of the whole unit of compiled code the page is in, one hex digit pair
+ * a page, into text (room for 2 * 64 + 1): to tell, after a fault there, what
+ * the guest had asked of the pages around. Returns the unit's first address. */
+uint64_t gmem_unit_states(uint64_t addr, char *text, size_t room)
+{
+	uint64_t first;
+
+	text[0] = 0;
+	if (!arena || !in_arena(addr, 1))
+		return 0;
+	first = page_of(addr) & ~(WX_UNIT / GX_PAGE - 1);
+	for (uint64_t p = first; p < first + WX_UNIT / GX_PAGE && p < arena_size / GX_PAGE && room > 2; p++) {
+		snprintf(text, room, "%02x", page_state[p]);
+		text += 2;
+		room -= 2;
+	}
+	return (uint64_t)arena + first * GX_PAGE;
 }
 
 int gmem_fault(uint64_t addr, int exec)
@@ -347,6 +498,8 @@ static int commit_data(uint64_t addr, uint64_t len, int prot)
 			if (host_commit((void *)unit, DATA_UNIT, DATA_PROT))
 				return -1;
 			/* All of it is there; the guest has what it asked for. */
+			renew_pages(page_of(unit), DATA_UNIT / GX_PAGE);
+			set_bit(unit_whole, page_of(unit) / (DATA_UNIT / GX_PAGE));
 			memset(&page_state[page_of(unit)], PG_USED | PG_COMMITTED, DATA_UNIT / GX_PAGE);
 			count_committed(DATA_UNIT / GX_PAGE, page_of(unit) + DATA_UNIT / GX_PAGE);
 			continue;
@@ -371,6 +524,7 @@ static int commit_data(uint64_t addr, uint64_t len, int prot)
 				b += GX_PAGE;
 			if (host_commit((void *)a, b - a, DATA_PROT))
 				return -1;
+			renew_pages(page_of(a), (b - a) / GX_PAGE);
 			memset(&page_state[page_of(a)], PG_USED | PG_COMMITTED, (b - a) / GX_PAGE);
 			count_committed((b - a) / GX_PAGE, page_of(b));
 			a = b;
@@ -441,14 +595,96 @@ static struct image *adopt_image(uint64_t addr, uint64_t len)
 	return NULL;
 }
 
-/* Replaces each svc #0 in [addr, addr+len) by a branch to a veneer. The pool
- * is not executable while veneers are added to it: that is safe as long as an
- * image is mapped entirely before any of it runs, which is what ld.so does. */
-static int patch_syscalls(uint64_t addr, uint64_t len)
+/*
+ * Code that checks itself. Widevine compares its code with what it should be
+ * and, if a single instruction differs, goes round in a loop for ever: its
+ * svcs are left as they are. On the Switch an svc #0 is a system call Horizon
+ * does not have, which it reports as an exception; the exception handler
+ * sends the thread to the veneer the svc would have had (gmem_svc_veneer()),
+ * which takes it to gx and back after the svc, as from any other. (Under
+ * qemu-user, the PC test bench, qemu carries such svcs out itself, against
+ * the PC's own kernel.)
+ */
+#define MAX_UNPATCHED 4096
+static struct {
+	uint64_t site, veneer;
+} unpatched[MAX_UNPATCHED];
+static int unpatched_count;
+static long unpatched_fd = -1;
+
+void gmem_leave_unpatched(long fd)
+{
+	unpatched_fd = fd;
+}
+
+void gmem_fd_closed(long fd)
+{
+	if (fd == unpatched_fd)
+		unpatched_fd = -1;
+	if (fd >= 0 && fd < MAX_FD_PATHS)
+		fd_paths[fd][0] = 0;
+}
+
+void gmem_fd_path(long fd, const char *path)
+{
+	if (fd < 0 || fd >= MAX_FD_PATHS || !path)
+		return;
+	strncpy(fd_paths[fd], path, sizeof(fd_paths[fd]) - 1);
+	fd_paths[fd][sizeof(fd_paths[fd]) - 1] = 0;
+}
+
+/* The svc a call came from, if it came through one of these veneers: exit is
+ * where the veneer has gx come back to, 16 bytes into its second half. 0
+ * otherwise. */
+uint64_t gmem_unpatched_site(uint64_t exit)
+{
+	for (int i = 0; i < unpatched_count; i++)
+		if (unpatched[i].veneer + VENEER_SIZE + 16 == exit)
+			return unpatched[i].site;
+	return 0;
+}
+
+/* Horizon turns such an svc into an exception with x8, the number of the
+ * system call, overwritten. The number is in the code, set just before the
+ * svc: the last instruction before it that writes x8, if it is a mov of a
+ * number and nothing branches in between. -1 if it cannot be told. */
+static int syscall_number_before(const uint32_t *code, uint64_t k)
+{
+	for (uint64_t j = k; j-- > 0 && k - j <= 16;) {
+		uint32_t ins = code[j];
+
+		if ((ins & 0x1f) == 8) {
+			if ((ins & 0xffe0001fu) == 0x52800008u || (ins & 0xffe0001fu) == 0xd2800008u)
+				return (int)((ins >> 5) & 0xffff);   /* movz w8 / x8, #n */
+			return -1;
+		}
+		if ((ins & 0x7c000000u) == 0x14000000u ||   /* b, bl */
+		    (ins & 0xff000010u) == 0x54000000u ||   /* b.cond */
+		    (ins & 0x7c000000u) == 0x34000000u ||   /* cbz, cbnz, tbz, tbnz */
+		    (ins & 0xfe000000u) == 0xd6000000u)     /* br, blr, ret */
+			return -1;
+	}
+	return -1;
+}
+
+uint64_t gmem_svc_veneer(uint64_t site)
+{
+	for (int i = 0; i < unpatched_count; i++)
+		if (unpatched[i].site == site)
+			return unpatched[i].veneer;
+	return 0;
+}
+
+/* Replaces each svc #0 in [addr, addr+len) by a branch to a veneer, or with
+ * leave_code only makes the veneers and notes where they are. The pool is not
+ * executable while veneers are added to it: that is safe as long as an image
+ * is mapped entirely before any of it runs, which is what ld.so does. */
+static int patch_syscalls(uint64_t addr, uint64_t len, int leave_code)
 {
 	struct image *img = image_of(addr);
 	uint32_t *code = (uint32_t *)addr;
-	int patched = 0, ret = 0;
+	int patched = 0, ret = 0, unknown = 0;
+	uint64_t entry;
 
 	for (uint64_t k = 0; k < len / 4; k++) {
 		uint64_t site = addr + k * 4;
@@ -459,7 +695,7 @@ static int patch_syscalls(uint64_t addr, uint64_t len)
 			continue;
 		if (!img)
 			img = adopt_image(addr, len);
-		if (!img || img->pool_next + VENEER_SIZE > img->pool_end) {
+		if (!img || img->pool_next + (leave_code ? 2 : 1) * VENEER_SIZE > img->pool_end) {
 			host_log("gx: no veneer left for the svc at %#lx\n", (unsigned long)site);
 			ret = -1;
 			break;
@@ -469,6 +705,18 @@ static int patch_syscalls(uint64_t addr, uint64_t len)
 			host_log("gx: cannot open the veneer pool at %#lx\n",
 				 (unsigned long)img->pool);
 			return -1;
+		}
+		entry = img->pool_next;
+		if (leave_code) {
+			/* A first half that puts the number back in x8 (see
+			 * syscall_number_before()), then the veneer itself. */
+			int nr = syscall_number_before(code, k);
+
+			v = (uint32_t *)img->pool_next;
+			v[0] = nr >= 0 ? 0xD2800008u | ((uint32_t)nr << 5) : 0xD503201Fu;   /* movz x8 / nop */
+			v[1] = 0x14000000u | ((VENEER_SIZE - 4) >> 2);                       /* b veneer */
+			unknown += nr < 0;
+			img->pool_next += VENEER_SIZE;
 		}
 		v = (uint32_t *)img->pool_next;
 		to_veneer = (int64_t)(img->pool_next - site);
@@ -486,7 +734,16 @@ static int patch_syscalls(uint64_t addr, uint64_t len)
 		v[4] = 0xA8C147F0u; /* exit: ldp x16, x17, [sp], #16 */
 		v[5] = 0x14000000u | (((uint32_t)(back >> 2)) & 0x03FFFFFFu);
 		*(uint64_t *)&v[6] = (uint64_t)gx_svc_trampoline;
-		code[k] = 0x14000000u | (((uint32_t)(to_veneer >> 2)) & 0x03FFFFFFu);
+		if (!leave_code) {
+			code[k] = 0x14000000u | (((uint32_t)(to_veneer >> 2)) & 0x03FFFFFFu);
+		} else if (unpatched_count < MAX_UNPATCHED) {
+			unpatched[unpatched_count].site = site;
+			unpatched[unpatched_count++].veneer = entry;
+		} else {
+			host_log("gx: too many svcs left as they are\n");
+			ret = -1;
+			break;
+		}
 		img->pool_next += VENEER_SIZE;
 		patched++;
 	}
@@ -499,6 +756,9 @@ static int patch_syscalls(uint64_t addr, uint64_t len)
 		}
 		host_flush_icache((void *)img->pool, img->pool_next - img->pool);
 	}
+	if (leave_code && patched)
+		host_log("gx: %d svcs left as they are, %d of them with a number that cannot be told\n",
+			 patched, unknown);
 	return ret ? ret : patched;
 }
 
@@ -961,9 +1221,25 @@ static long do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, ui
 		}
 		unmap_range(addr, size);
 	} else {
-		addr = anonymous ? find_free_anonymous(size) : new_image(size);
-		if (!addr)
+		if (anonymous && (size > MAPPING_MAX ||
+				  (size > MAPPING_ODD_MAX && (size & (size - 1))))) {
+			static int said;
+
+			if (said++ < 8)
+				host_log("gx: %lu MB of addresses refused: more than gx gives at once\n",
+					 (unsigned long)(size >> 20));
 			return -GX_ENOMEM;
+		}
+		addr = anonymous ? find_free_anonymous(size) : new_image(size);
+		if (!addr) {
+			if (size >= (1UL << 30))
+				report_no_room(size);
+			return -GX_ENOMEM;
+		}
+		if (size >= (8UL << 30) && getenv("GX_BIG_MAPS"))
+			host_log("gx: %lu MB of addresses at arena + %lu GB (prot %d)\n",
+				 (unsigned long)(size >> 20),
+				 (unsigned long)((addr - (uint64_t)arena) >> 30), prot);
 	}
 
 	if (anonymous && (prot & PG_PROT) == WX_PROT) {
@@ -994,11 +1270,17 @@ static long do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, ui
 		return ret;
 	}
 	if (prot & GX_PROT_EXEC) {
-		if (patch_syscalls(addr, size) < 0) {
+		struct image *img;
+
+		if (patch_syscalls(addr, size, fd == unpatched_fd) < 0) {
 			release(addr, size);
 			return -GX_ENOMEM;
 		}
 		host_flush_icache((void *)addr, size);
+		/* The image now has code from this file: that is its name. */
+		img = image_of(addr);
+		if (img && !img->path[0] && fd >= 0 && fd < MAX_FD_PATHS)
+			memcpy(img->path, fd_paths[fd], sizeof(img->path));
 	}
 	if (prot != (GX_PROT_READ | GX_PROT_WRITE)) {
 		if (prot & PG_PROT) {
@@ -1092,7 +1374,11 @@ long gmem_mprotect(uint64_t addr, uint64_t len, int prot)
 							 : commit(run_addr, (q - p) * GX_PAGE, prot))
 				ret = -GX_ENOMEM;
 		} else if (!(page_state[p] & (PG_SHARED | GX_PROT_EXEC)) && is_data(run_addr, prot)) {
-			/* Data: the protection is the guest's idea of it, no more. */
+			/* Data: the protection is the guest's idea of it, no more.
+			 * Accessible, it is no longer given up. */
+			if (prot & PG_PROT)
+				for (uint64_t k = p; k < q; k++)
+					clear_bit(page_discarded, k);
 			memset(&page_state[p], PG_USED | PG_COMMITTED | (prot & PG_PROT), q - p);
 		} else {
 			/* Dropping all access keeps the contents: the guest may restore it. */
@@ -1101,14 +1387,46 @@ long gmem_mprotect(uint64_t addr, uint64_t len, int prot)
 				 * protection it was mapped with. */
 				if (!(page_state[p] & PG_SHARED))
 					ret = -13; /* EACCES: the host refuses this protection */
-			} else
+			} else {
+				/* Data made code is mapped anew by some hosts. */
+				renew_pages(p, q - p);
 				memset(&page_state[p], PG_USED | PG_COMMITTED | (prot & PG_PROT) |
 				       (page_state[p] & PG_SHARED), q - p);
+			}
 		}
 		p = q;
 	}
 	host_lock_release(lock);
 	return ret;
+}
+
+/* The units of [first, first+n) that the host gave in one piece and that the
+ * guest has all given up (inaccessible, and cleared by madvise): back to the
+ * host, in that same piece. The guest still has the addresses, inaccessible;
+ * making them accessible again commits them anew, zeroes as they were. */
+static void give_back_units(uint64_t first, uint64_t n)
+{
+	const uint64_t per_unit = DATA_UNIT / GX_PAGE;
+
+	if (!n)
+		return;
+	for (uint64_t u = first / per_unit; u <= (first + n - 1) / per_unit; u++) {
+		uint64_t from = u * per_unit, p;
+
+		if (!bit(unit_whole, u) || (from + per_unit) * GX_PAGE > arena_size)
+			continue;
+		for (p = from; p < from + per_unit; p++)
+			if (page_state[p] != (PG_USED | PG_COMMITTED) || !bit(page_discarded, p))
+				break;
+		if (p < from + per_unit)
+			continue;
+		if (host_decommit(arena + from * GX_PAGE, DATA_UNIT))
+			continue;
+		renew_pages(from, per_unit);
+		memset(&page_state[from], PG_USED, per_unit);
+		count_committed(-(int64_t)per_unit, 0);
+		units_given_back++;
+	}
 }
 
 long gmem_madvise(uint64_t addr, uint64_t len, int advice)
@@ -1139,8 +1457,12 @@ long gmem_madvise(uint64_t addr, uint64_t len, int advice)
 			   (!(state & PG_PROT) && is_data((uint64_t)arena + p * GX_PAGE, 0))) {
 			/* Cleared and kept, also what has no access (how
 			 * PartitionAlloc decommits): giving it back would cut the
-			 * host's mapping in pieces. */
+			 * host's mapping in pieces. What has no access goes back
+			 * by whole units, below. */
 			memset(arena + p * GX_PAGE, 0, (q - p) * GX_PAGE);
+			if (!(state & PG_PROT))
+				for (uint64_t k = p; k < q; k++)
+					set_bit(page_discarded, k);
 		} else if (!(state & PG_PROT)) {
 			host_decommit(arena + p * GX_PAGE, (q - p) * GX_PAGE);
 			memset(&page_state[p], PG_USED, q - p);
@@ -1148,6 +1470,7 @@ long gmem_madvise(uint64_t addr, uint64_t len, int advice)
 		}
 		p = q;
 	}
+	give_back_units(page_of(addr), size / GX_PAGE);
 	host_lock_release(lock);
 	return 0;
 }
@@ -1203,6 +1526,119 @@ long gmem_brk(uint64_t addr)
 }
 
 /* For crash reports: the image addr belongs to, if any. */
+/*
+ * The guest's memory as /proc/self/maps would show it: one line per run of
+ * pages with the same state, cut at the edges of images, with the path of the
+ * file an image came from. Programs read it to know themselves (Chromium for
+ * its stack traces, Widevine to check that nothing was put in with it), and
+ * the kernel, which has no memory of ours to show, would give an empty file.
+ * Returns the length of the text in *out (malloc'd), or -1.
+ */
+/* The end of the run of pages, from p, that are in the state page p is in:
+ * eight pages at a time where it can, the runs being long (a reservation of
+ * V8's is tens of millions of pages). */
+static uint64_t run_end(uint64_t p, uint64_t last)
+{
+	uint8_t s = page_state[p];
+	uint64_t q = p + 1, word = (uint64_t)s * 0x0101010101010101ULL;
+
+	while (q < last && (q & 7) && page_state[q] == s)
+		q++;
+	if (q < last && !(q & 7))
+		while (q + 8 <= last && *(const uint64_t *)&page_state[q] == word)
+			q += 8;
+	while (q < last && page_state[q] == s)
+		q++;
+	return q;
+}
+
+long gmem_maps_text(char **out)
+{
+	size_t cap = 256 << 10, len = 0;
+	char *text = malloc(cap);
+	uint64_t first, last, started = host_now_ns(), took;
+
+	if (!text)
+		return -1;
+	/* The images there are, by address, once: looked up for each run of
+	 * pages (there are thousands), a walk of all MAX_IMAGES each time was
+	 * most of the cost. */
+	struct image *sorted[MAX_IMAGES];
+	int count = 0;
+
+	host_lock_acquire(lock);
+	for (int i = 0; i < MAX_IMAGES; i++)
+		if (images[i].end)
+			sorted[count++] = &images[i];
+	for (int i = 1; i < count; i++)   /* insertion sort: few, nearly sorted */
+		for (int j = i; j > 0 && sorted[j - 1]->start > sorted[j]->start; j--) {
+			struct image *t = sorted[j];
+
+			sorted[j] = sorted[j - 1];
+			sorted[j - 1] = t;
+		}
+	first = 0;
+	last = top_page < arena_size / GX_PAGE ? top_page + 1 : arena_size / GX_PAGE;
+	for (uint64_t p = first; p < last;) {
+		uint8_t s = page_state[p];
+		uint64_t q = run_end(p, last), a, b, cut;
+		struct image *img = NULL;
+		int lo = 0, hi = count;
+
+		if (!(s & PG_USED) || (s & PG_HOLE)) {
+			p = q;
+			continue;
+		}
+		a = (uint64_t)arena + p * GX_PAGE;
+		b = (uint64_t)arena + q * GX_PAGE;
+		/* The first image that ends past a (binary search): a is in it
+		 * if it starts at or before a; else it is the next one along. */
+		while (lo < hi) {
+			int mid = (lo + hi) / 2;
+
+			if (sorted[mid]->end <= a)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		/* Cut the run where an image starts or ends inside it. */
+		cut = b;
+		if (lo < count && sorted[lo]->start <= a) {
+			img = sorted[lo];
+			if (img->end < cut)
+				cut = img->end;
+		} else if (lo < count && sorted[lo]->start < cut) {
+			cut = sorted[lo]->start;
+		}
+		if (len + 256 > cap) {
+			char *more = realloc(text, cap * 2);
+
+			if (!more || cap >= (8u << 20))
+				break;
+			text = more;
+			cap *= 2;
+		}
+		len += snprintf(text + len, cap - len, "%012lx-%012lx %c%c%cp %08lx %s %lu %s%s\n",
+				(unsigned long)a, (unsigned long)cut,
+				(s & PG_COMMITTED) && (s & GX_PROT_READ) ? 'r' : '-',
+				(s & PG_COMMITTED) && (s & GX_PROT_WRITE) ? 'w' : '-',
+				(s & PG_COMMITTED) && (s & GX_PROT_EXEC) ? 'x' : '-',
+				(unsigned long)(img ? a - img->start : 0),
+				img && img->path[0] ? "fd:00" : "00:00",
+				img && img->path[0] ? (unsigned long)(img - images) + 1000 : 0UL,
+				img && img->path[0] ? "                   " : "",
+				img ? img->path : "");
+		p = page_of(cut);
+	}
+	took = host_now_ns() - started;
+	maps_reads++;
+	if (took > maps_worst_ns)
+		maps_worst_ns = took;
+	host_lock_release(lock);
+	*out = text;
+	return (long)len;
+}
+
 int gmem_describe(uint64_t addr, uint64_t *base)
 {
 	struct image *img;

@@ -23,6 +23,10 @@ void *video_symbol(const char *name);
  * how long each took: nothing if there were none. */
 void video_report(void);
 
+/* How far apart the pictures of the video being played are meant to be
+ * shown, in nanoseconds: 0 if none was handed out in the last two seconds. */
+uint64_t video_frame_interval(uint64_t now);
+
 long gx_video_available(void);
 long gx_video_open(const uint8_t *extradata, long size);
 long gx_video_send(long handle, const uint8_t *data, long size, int64_t pts);

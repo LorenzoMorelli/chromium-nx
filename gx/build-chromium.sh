@@ -30,7 +30,7 @@ CHROMIUM=/usr/lib/chromium/chromium-headless-shell
 FULL_FLAGS="--no-sandbox --single-process --no-zygote --ozone-platform=wayland --user-data-dir=/root/profile \
 --no-first-run --no-default-browser-check --disable-breakpad --disable-crashpad-for-testing --test-type \
 --password-store=basic --disable-background-networking --disable-component-update \
---disk-cache-size=33554432 --media-cache-size=33554432 --disable-quic --hide-crash-restore-bubble --enable-spatial-navigation --remote-debugging-pipe"
+--disk-cache-size=33554432 --media-cache-size=33554432 --disable-quic --hide-crash-restore-bubble --enable-spatial-navigation --remote-debugging-pipe --disable-features=MediaRouter"
 # Where its address bar is, for gx (-A).
 FULL_ADDRESS=225,46,1150,80
 
@@ -42,8 +42,8 @@ if [ ! -e "$IMAGE" ] || [ "$0" -nt "$IMAGE" ] || [ $CHROMIUM -nt "$IMAGE" ]; the
 	mkdir -p "$ROOT"/{proc,sys,dev,tmp,run,root,lib,etc/ssl/certs,usr/lib,usr/share/gx,usr/share/fonts}
 	cp -r /usr/lib/chromium "$ROOT/usr/lib/" || exit 1
 
-	# Every library the binary is linked against, and the ones NSS loads
-	# by name at run time.
+	# Every library the binary is linked against, the ones NSS loads by
+	# name at run time, and the ones Widevine is linked against.
 	# chromium-shell, if it is installed, is the same engine with a window
 	# (the "wayland" mode below wants it).
 	SHELL_BIN=/usr/lib/chromium/chromium-shell
@@ -56,7 +56,8 @@ if [ ! -e "$IMAGE" ] || [ "$0" -nt "$IMAGE" ] || [ $CHROMIUM -nt "$IMAGE" ]; the
 		$([ -z "$FULL_BIN" ] || $QEMU $ARM64_LD --list $FULL_BIN | awk '$2 == "=>" { print $3 }') \
 		$ARM64_LIB/libsoftokn3.so $ARM64_LIB/libfreebl3.so $ARM64_LIB/libfreeblpriv3.so \
 		$ARM64_LIB/libnssckbi.so $ARM64_LIB/libnssdbm3.so $ARM64_LIB/libsqlite3.so.0 \
-		$ARM64_LIB/libnss_*.so.2 $ARM64_LIB/libgcc_s.so.1; do
+		$ARM64_LIB/libnss_*.so.2 $ARM64_LIB/libgcc_s.so.1 \
+		$ARM64_LIB/libdl.so.2 $ARM64_LIB/libpthread.so.0; do
 		cp -L "$lib" "$ROOT/lib/" || exit 1
 	done
 	cp -L $ARM64_LD "$ROOT/lib/ld-linux-aarch64.so.1" || exit 1
@@ -113,8 +114,22 @@ GX_THUNK(gx_audio_drop) GX_THUNK(gx_audio_close)' | tr ' ' '\n' >"$A/host.list"
 	fi
 	if [ -e "$OUT/media/test.mp4" ]; then
 		cp "$OUT/media/test.mp4" "$ROOT/usr/share/gx/test.mp4"
-		echo '<body style="margin:0;background:#000"><video src="test.mp4" autoplay muted loop style="width:100%"></video>' \
-			>"$ROOT/usr/share/gx/video.html"
+		# With what it says of itself every second: pictures shown and
+		# dropped, and how evenly they come (the spread of the time
+		# between two, in milliseconds).
+		cat >"$ROOT/usr/share/gx/video.html" <<'EOF'
+<body style="margin:0;background:#000;color:#ff0;font:28px monospace">
+<video id=v src="test.mp4" autoplay muted loop style="width:100%"></video>
+<p id=o style="position:absolute;top:0;left:10px;background:#000a"></p><script>
+let gaps=[],last=0,shown=0,t0=performance.now();
+function frame(now,meta){if(last)gaps.push(now-last);last=now;shown++;v.requestVideoFrameCallback(frame)}
+v.requestVideoFrameCallback(frame);
+setInterval(()=>{const q=v.getVideoPlaybackQuality(),n=gaps.length;
+ const mean=n?gaps.reduce((a,b)=>a+b)/n:0,sd=n?Math.sqrt(gaps.reduce((a,b)=>a+(b-mean)*(b-mean),0)/n):0;
+ const line='video: '+shown+' shown/s, mean '+mean.toFixed(1)+' ms, spread '+sd.toFixed(1)+' ms, dropped '+q.droppedVideoFrames+' of '+q.totalVideoFrames;
+ o.textContent=line;console.log(line);gaps=[];shown=0},1000);
+</script>
+EOF
 	fi
 	cat >"$ROOT/usr/share/gx/page.html" <<'EOF'
 <!doctype html><html><head><title>gx page</title>

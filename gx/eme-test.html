@@ -1,0 +1,19 @@
+<!doctype html><title>EME test</title><pre id=o></pre><script>
+function say(t){console.log('EME: '+t);document.getElementById('o').textContent+=t+'\n';document.title=t}
+// A PSSH box for Widevine with one key id: enough for the CDM to make a license request.
+var kid=new Uint8Array(16).fill(1), data=new Uint8Array([0x12,0x10].concat(Array.from(kid)));
+var sys=[0xed,0xef,0x8b,0xa9,0x79,0xd6,0x4a,0xce,0xa3,0xc8,0x27,0xdc,0xd5,0x1d,0x21,0xed];
+var box=new Uint8Array(32+data.length), v=new DataView(box.buffer);
+v.setUint32(0,box.length);box.set([0x70,0x73,0x73,0x68],4);box.set(sys,12);v.setUint32(28,data.length);box.set(data,32);
+var cfg=[{initDataTypes:['cenc'],videoCapabilities:[{contentType:'video/mp4; codecs="avc1.4d401f"',robustness:'SW_SECURE_CRYPTO'}],audioCapabilities:[{contentType:'audio/mp4; codecs="mp4a.40.2"',robustness:'SW_SECURE_CRYPTO'}]}];
+say('1 asking for com.widevine.alpha');
+navigator.requestMediaKeySystemAccess('com.widevine.alpha',cfg).then(function(a){
+ say('2 access OK: '+JSON.stringify(a.getConfiguration().videoCapabilities));
+ return a.createMediaKeys();
+}).then(function(k){
+ say('3 MediaKeys created (CDM loaded)');
+ var s=k.createSession();
+ s.addEventListener('message',function(e){say('4 PASS license request of '+e.message.byteLength+' bytes ('+e.messageType+')')});
+ return s.generateRequest('cenc',box);
+}).then(function(){say('generateRequest resolved')}).catch(function(e){say('FAIL '+e.name+': '+e.message)});
+</script>

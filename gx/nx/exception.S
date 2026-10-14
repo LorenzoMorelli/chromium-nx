@@ -73,8 +73,15 @@ CODE_BEGIN __libnx_exception_entry
     // fault is there to turn around. To find out takes C, and everything C
     // may change is the thread's still, so it is kept: x9-x18 and the vector
     // registers.
+    // And a third: an svc #0, a system call Horizon does not have, from
+    // code whose svcs gx left as they are (gmem.c). It goes to its veneer.
     ldr w2, [x1, #108]
     lsr w2, w2, #26
+    cmp w0, #0x301              // ThreadExceptionDesc_BadSVC
+    bne 0f
+    mov w2, #0x15
+0:  cmp w2, #0x15               // svc
+    beq 1f
     cmp w2, #0x20               // instruction abort
     beq 1f
     cmp w2, #0x24               // data abort
@@ -105,11 +112,16 @@ CODE_BEGIN __libnx_exception_entry
     str q\n, [x5, #(\n * 16)]
     .endr
     mov sp, x4
-    ldr x0, [x1, #112]          // the address that was refused
+    cmp w2, #0x15
+    bne 3f
+    add x0, x1, #88             // where the thread goes on from
+    bl gx_nx_svc
+    b 4f
+3:  ldr x0, [x1, #112]          // the address that was refused
     cmp w2, #0x20
     cset w1, eq                 // as a jump?
     bl gx_nx_fault
-    mov w7, w0
+4:  mov w7, w0
     mov x4, sp
     add x5, x4, #128
     .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31

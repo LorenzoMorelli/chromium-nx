@@ -199,6 +199,104 @@ static void nx_mutex_unlock(struct lkl_mutex *mx)
 
 /* ---------- threads ---------- */
 
+/*
+ * gx: the kernel is one processor, taken and given back by host threads
+ * (arch/lkl/kernel/cpu.c, with gx's lkl-cpu-priority.patch calling here).
+ * A holder that waits for a core of the console, behind threads of the
+ * guest's priority, holds every thread that needs the kernel: so a holder
+ * runs at the priority of the kernel's own threads for as long as it holds,
+ * and gets its own back when it lets go.
+ */
+#define MAX_BOOSTED 512
+static struct {
+	Handle handle;
+	s32 base;        /* the thread's own priority, read once */
+	int boosted;
+} boosted[MAX_BOOSTED];
+static Mutex boost_lock;
+
+static int boost_slot(Handle handle)
+{
+	int free = -1;
+
+	for (int i = 0; i < MAX_BOOSTED; i++) {
+		if (boosted[i].handle == handle)
+			return i;
+		if (free < 0 && !boosted[i].handle)
+			free = i;
+	}
+	if (free >= 0) {
+		s32 prio;
+
+		if (R_FAILED(svcGetThreadPriority(&prio, handle)))
+			return -1;
+		boosted[free].handle = handle;
+		boosted[free].base = prio;
+		boosted[free].boosted = 0;
+	}
+	return free;
+}
+
+static void boost(Handle handle)
+{
+	int i, set = 0;
+
+	mutexLock(&boost_lock);
+	i = boost_slot(handle);
+	if (i >= 0 && !boosted[i].boosted && boosted[i].base > NX_THREAD_PRIO) {
+		boosted[i].boosted = 1;
+		set = 1;
+	}
+	mutexUnlock(&boost_lock);
+	if (set)
+		svcSetThreadPriority(handle, NX_THREAD_PRIO);
+}
+
+static void unboost(Handle handle)
+{
+	int i, base = -1;
+
+	mutexLock(&boost_lock);
+	i = boost_slot(handle);
+	if (i >= 0 && boosted[i].boosted) {
+		boosted[i].boosted = 0;
+		base = boosted[i].base;
+	}
+	mutexUnlock(&boost_lock);
+	if (base >= 0)
+		svcSetThreadPriority(handle, base);
+}
+
+/* A thread whose own priority the host changes (host_nx.c, by name): the
+ * table has to know, or it would put the old one back. */
+void nx_thread_base_priority(Handle handle, s32 prio)
+{
+	int i;
+
+	mutexLock(&boost_lock);
+	i = boost_slot(handle);
+	if (i >= 0)
+		boosted[i].base = prio;
+	mutexUnlock(&boost_lock);
+}
+
+void lkl_cpu_hook_taken(void)
+{
+	boost(threadGetCurHandle());
+}
+
+void lkl_cpu_hook_released(void)
+{
+	unboost(threadGetCurHandle());
+}
+
+void lkl_cpu_hook_handed(lkl_thread_t to)
+{
+	unboost(threadGetCurHandle());
+	if (to)
+		boost(((Thread *)to)->handle);
+}
+
 static lkl_thread_t nx_thread_create(void (*f)(void *), void *arg)
 {
 	Thread *t = malloc(sizeof(*t));

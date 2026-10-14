@@ -104,11 +104,23 @@ void gmem_set_brk(uint64_t start);
 /* Reserves room for an ELF image plus the veneers its syscalls will need. */
 long gmem_reserve_image(uint64_t span);
 int gmem_describe(uint64_t addr, uint64_t *base);
+/* The code mapped from this file keeps its svcs (see gmem.c), until it is
+ * closed. And the veneer for such an svc, 0 if it has none. */
+void gmem_leave_unpatched(long fd);
+void gmem_fd_closed(long fd);
+/* The path of an open file, for the name of an image mapped from it; and the
+ * guest's memory as /proc/self/maps shows it (malloc'd text, its length). */
+void gmem_fd_path(long fd, const char *path);
+long gmem_maps_text(char **out);
+uint64_t gmem_svc_veneer(uint64_t site);
+uint64_t gmem_unpatched_site(uint64_t exit);
 void gmem_report(void);
+
 /* For the host to call when the guest's memory at addr refused an access (a
  * jump to it if exec, a read or a write otherwise): returns whether the access
  * is one to try again. See gmem.c on memory writable and executable. */
 int gmem_fault(uint64_t addr, int exec);
+uint64_t gmem_unit_states(uint64_t addr, char *text, size_t room);
 int gmem_page_state(uint64_t addr);
 
 /* gelf.c */
@@ -126,6 +138,7 @@ long gx_do_syscall(struct gx_frame *frame);
 /* Says where every guest thread is: what a host shows when the guest seems
  * stuck. */
 void gx_report_threads(void);
+void gx_report_calls(void);   /* the calls that held the kernel longest */
 /* Says how the kernel's own memory is doing (its /proc/meminfo, in short):
  * files of its memory filesystems and its network buffers all come out of
  * what it was started with, and it panics when that is gone. */
@@ -165,15 +178,43 @@ void host_yield(void);
 /* The calling thread, as something host_thread_cpu_ns() takes from any
  * thread: the processor time the thread has used. */
 uint64_t host_thread_self(void);
+/* A guest thread told its name (prctl), or asked for a scheduling class
+ * (sched_setscheduler: policy 1 FIFO, 2 RR): the host may give it a
+ * priority of its own. */
+void host_thread_named(uint64_t thread, const char *name);
+void host_thread_scheduling(uint64_t thread, int policy);
+/* The calling host thread is on the drawing path (the Wayland loop grants
+ * the browser its frames): the priority of what draws, above the guest's. */
+void host_thread_drawing(void);
+/* For the host's report every 10 s: how late the frames were granted. */
+void wl_report(void);
 uint64_t host_thread_cpu_ns(uint64_t thread);
+/* Where a thread of the guest is, for reports: its pc and lr, the thread paused
+ * for the moment it takes to read them. 0 if the host cannot tell. */
+uint64_t host_thread_pc(uint64_t thread, uint64_t *lr);
 void host_exit(int code) __attribute__((noreturn));
 void host_console_write(int fd, const void *buf, size_t len);
 uint64_t host_hwcap(int which);
 uint64_t host_now_ns(void);   /* a clock that only goes forward */
+/* The screen's refreshes so far, and when the last one was (host_now_ns()):
+ * 0 where the host has no such thing, and frames go on a timer. */
+uint64_t host_vblank(uint64_t *when);
 void host_random(void *buf, size_t len);
 /* A host function the guest may call through gx_hostcall (EGL, GLES), or NULL. */
 void *host_symbol(const char *name);
 void host_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* gpool.c: the pages a host maps into the arena, one byte each, set when
+ * mapped. Large pieces are GPOOL_LARGE pages or more: the unit data is
+ * committed by (gmem.c). */
+#define GPOOL_LARGE 64
+struct gpool {
+	uint8_t *used;
+	size_t pages, free, hint;
+};
+int gpool_init(struct gpool *pool, size_t pages);
+size_t gpool_take(struct gpool *pool, size_t n, size_t *first);
+void gpool_give(struct gpool *pool, size_t first, size_t n);
 
 struct host_lock;
 struct host_cond;

@@ -17,6 +17,9 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 #include "gx.h"
 #include "video.h"
 
@@ -30,8 +33,11 @@ struct decoder {
 	int head, count;
 	AVFrame *current;                      /* the one last handed out */
 	AVFrame *plain;                        /* it, out of the hardware's memory */
+	uint8_t *plain_memory;                 /* what plain's planes are in */
+	int plain_width, plain_height;
 	int hardware, drained;
-	long pictures;
+	long pictures, packets;
+	int64_t last_pts;                      /* of the last picture handed out */
 };
 
 static struct decoder decoders[MAX_DECODERS];
@@ -39,7 +45,10 @@ static struct host_lock *lock;
 /* Where the time goes, for video_report(): pictures handed to the guest, and
  * the time spent decoding them (waiting for the hardware included) and
  * copying them out. */
-static uint64_t copied, decode_ns, copy_ns, slowest_decode_ns, slowest_copy_ns;
+static uint64_t copied, sent, decode_ns, copy_ns, slowest_decode_ns, slowest_copy_ns;
+/* How far apart the pictures of the stream are meant to be shown, and when the
+ * last one was handed out: see video_frame_interval(). */
+static uint64_t frame_interval_ns, last_picture_ns;
 
 static void complain(const char *what, int error)
 {
@@ -54,11 +63,16 @@ static void complain(const char *what, int error)
 
 void video_report(void)
 {
-	static uint64_t last;
-	uint64_t count = copied - last;
+	static uint64_t last, last_sent;
+	uint64_t count = copied - last, packets = sent - last_sent;
 
-	if (!count)
+	last_sent = sent;
+	if (!count) {
+		/* Packets came in and nothing came out: worth a line. */
+		if (packets)
+			host_log("gx: video: %lu packets in 10 s, no pictures\n", (unsigned long)packets);
 		return;
+	}
 	last = copied;
 	host_log("gx: video: %lu pictures; each %lu us to decode (%lu at most), %lu us to copy (%lu at most)\n",
 		 (unsigned long)count, (unsigned long)(decode_ns / count / 1000),
@@ -111,6 +125,7 @@ long gx_video_open(const uint8_t *extradata, long size)
 		}
 	if (d && codec) {
 		memset(d, 0, sizeof(*d));
+		d->last_pts = AV_NOPTS_VALUE;
 		d->ctx = avcodec_alloc_context3(codec);
 	}
 	host_lock_release(lock);
@@ -144,7 +159,8 @@ long gx_video_open(const uint8_t *extradata, long size)
 		gx_video_close(handle);
 		return -1;
 	}
-	host_log("gx: video: H.264 is decoded by the host%s\n", d->hardware ? ", in hardware" : "");
+	host_log("gx: video: H.264 is decoded by the host%s (%ld bytes of extradata)\n",
+		 d->hardware ? ", in hardware" : "", size);
 	return handle;
 }
 
@@ -181,6 +197,7 @@ long gx_video_send(long handle, const uint8_t *data, long size, int64_t pts)
 		return 0;
 	}
 	d->drained = 0;
+	sent++;
 	if (av_new_packet(d->packet, size) < 0)
 		return -1;
 	memcpy(d->packet->data, data, size);
@@ -230,7 +247,85 @@ long gx_video_receive(long handle, struct gx_video_frame *out)
 	if (!d->pictures++)
 		host_log("gx: video: first picture, %dx%d (%s)\n", frame->width, frame->height,
 			 av_get_pix_fmt_name(frame->format));
+	/* Its distance to the one before, in the stream (in microseconds:
+	 * pkt_timebase), if it is a likely one: from 120 down to 10 a second. */
+	if (out->pts != AV_NOPTS_VALUE && d->last_pts != AV_NOPTS_VALUE &&
+	    out->pts - d->last_pts >= 8000 && out->pts - d->last_pts <= 100000)
+		frame_interval_ns = (uint64_t)(out->pts - d->last_pts) * 1000;
+	d->last_pts = out->pts;
+	last_picture_ns = host_now_ns();
 	return 1;
+}
+
+uint64_t video_frame_interval(uint64_t now)
+{
+	return last_picture_ns && now - last_picture_ns < 2000000000ULL ? frame_interval_ns : 0;
+}
+
+/* U and V, interleaved as the hardware gives them, into planes of their own:
+ * one row of n pairs. */
+static void split_uv(const uint8_t *uv, uint8_t *u, uint8_t *v, int n)
+{
+	int x = 0;
+
+#ifdef __aarch64__
+	for (; x + 16 <= n; x += 16) {
+		uint8x16x2_t pair = vld2q_u8(uv + 2 * x);
+
+		vst1q_u8(u + x, pair.val[0]);
+		vst1q_u8(v + x, pair.val[1]);
+	}
+#endif
+	for (; x < n; x++) {
+		u[x] = uv[2 * x];
+		v[x] = uv[2 * x + 1];
+	}
+}
+
+static void free_plain_memory(void *opaque, uint8_t *data)
+{
+	(void)opaque;
+	free(data);
+}
+
+/* Where a picture of the hardware is taken out to: rows and planes on 256
+ * bytes, which is what has the console's image engine (VIC) do it. Anywhere
+ * else the processor reads the decoder's memory itself, which it does slowly.
+ * Made once for a size, and kept. */
+static int prepare_plain(struct decoder *d, const AVFrame *frame)
+{
+	const AVHWFramesContext *frames = (const AVHWFramesContext *)frame->hw_frames_ctx->data;
+	int pitch = (frame->width + 255) & ~255, rows = (frame->height + 31) & ~31;
+	size_t luma = (size_t)pitch * rows, size = luma + (size_t)pitch * rows / 2;
+	AVBufferRef *buffer;
+	uint8_t *memory;
+
+	if (d->plain_memory && d->plain_width == frame->width && d->plain_height == frame->height &&
+	    d->plain->format == frames->sw_format)
+		return 0;
+	av_frame_unref(d->plain);
+	d->plain_memory = NULL;
+	if (frames->sw_format != AV_PIX_FMT_NV12)
+		return -1;
+	memory = aligned_alloc(256, (size + 255) & ~(size_t)255);
+	buffer = memory ? av_buffer_create(memory, size, free_plain_memory, NULL, 0) : NULL;
+	if (!buffer) {
+		free(memory);
+		return -1;
+	}
+	d->plain->buf[0] = buffer;
+	d->plain->format = frames->sw_format;
+	d->plain->width = frame->width;
+	d->plain->height = frame->height;
+	d->plain->data[0] = memory;
+	d->plain->data[1] = memory + luma;
+	d->plain->linesize[0] = d->plain->linesize[1] = pitch;
+	d->plain_memory = memory;
+	d->plain_width = frame->width;
+	d->plain_height = frame->height;
+	host_log("gx: video: pictures of %dx%d taken out to rows of %d bytes\n", frame->width,
+		 frame->height, pitch);
+	return 0;
 }
 
 /* The picture last received, into three planes of the guest's: Y, U and V,
@@ -249,7 +344,8 @@ long gx_video_copy(long handle, uint8_t *y, long y_stride, uint8_t *u, long u_st
 		/* Out of the decoder's memory first. */
 		int ret;
 
-		av_frame_unref(d->plain);
+		if (prepare_plain(d, frame) < 0)
+			av_frame_unref(d->plain);   /* FFmpeg makes it as it likes */
 		ret = av_hwframe_transfer_data(d->plain, frame, 0);
 		if (ret < 0) {
 			complain("a picture could not be taken out of the decoder", ret);
@@ -263,15 +359,9 @@ long gx_video_copy(long handle, uint8_t *y, long y_stride, uint8_t *u, long u_st
 		memcpy(y + row * y_stride, frame->data[0] + row * frame->linesize[0], width);
 	if (frame->format == AV_PIX_FMT_NV12) {
 		/* U and V come interleaved from the hardware. */
-		for (int row = 0; row < (height + 1) / 2; row++) {
-			const uint8_t *uv = frame->data[1] + row * frame->linesize[1];
-			uint8_t *up = u + row * u_stride, *vp = v + row * v_stride;
-
-			for (int x = 0; x < (width + 1) / 2; x++) {
-				up[x] = uv[2 * x];
-				vp[x] = uv[2 * x + 1];
-			}
-		}
+		for (int row = 0; row < (height + 1) / 2; row++)
+			split_uv(frame->data[1] + row * frame->linesize[1], u + row * u_stride,
+				 v + row * v_stride, (width + 1) / 2);
 	} else if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
 		for (int row = 0; row < (height + 1) / 2; row++) {
 			memcpy(u + row * u_stride, frame->data[1] + row * frame->linesize[1], (width + 1) / 2);
@@ -308,6 +398,7 @@ void gx_video_flush(long handle)
 	avcodec_flush_buffers(d->ctx);
 	forget_pictures(d);
 	d->drained = 0;
+	d->last_pts = AV_NOPTS_VALUE;
 }
 
 void gx_video_close(long handle)

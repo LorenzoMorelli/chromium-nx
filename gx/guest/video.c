@@ -23,6 +23,7 @@
 #define _GNU_SOURCE
 #include <link.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -126,6 +127,19 @@ static long session_of(void *ctx, int make)
 /* A packet in, and a picture out if the host has one ready: not the picture
  * of that packet, pictures come out later than they go in and in the order
  * they are shown. An empty packet asks for what is left. */
+/* FFmpeg's own, with a word in the log: the player chose this decoder. */
+static int (*original_init)(void *ctx);
+static int init(void *ctx)
+{
+	int ret = original_init(ctx);
+	char text[96];
+
+	snprintf(text, sizeof(text), "gx: video: the browser opens its H.264 decoder, %dx%d (%s)\n",
+		 FIELD(int32_t, ctx, CTX_WIDTH), FIELD(int32_t, ctx, CTX_HEIGHT), ret < 0 ? "refused" : "ok");
+	say(text);
+	return ret;
+}
+
 static int decode(void *ctx, void *frame, int *got, void *packet)
 {
 	int (*get_buffer)(void *, void *, int) = FIELD(void *, ctx, CTX_GET_BUFFER2);
@@ -248,6 +262,8 @@ static int look(struct dl_phdr_info *info, size_t size, void *unused)
 			original_decode = FIELD(void *, p, CODEC_DECODE);
 			original_flush = FIELD(void *, p, CODEC_FLUSH);
 			original_close = FIELD(void *, p, CODEC_CLOSE);
+			original_init = FIELD(void *, p, CODEC_INIT);
+			FIELD(void *, p, CODEC_INIT) = init;
 			FIELD(void *, p, CODEC_DECODE) = decode;
 			FIELD(void *, p, CODEC_FLUSH) = flush;
 			FIELD(void *, p, CODEC_CLOSE) = close_decoder;

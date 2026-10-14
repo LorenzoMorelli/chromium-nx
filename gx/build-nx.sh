@@ -47,6 +47,21 @@ for opt in $WITHOUT; do
 		rm -f "$LKL/lib/lkl.o" "$LINUX/.config"
 	fi
 done
+# gx's changes to the kernel, once: fewer threads of its own (lkl-threads.patch).
+if git -C "$LINUX" apply --check "$SRC/lkl-threads.patch" 2>/dev/null; then
+	git -C "$LINUX" apply "$SRC/lkl-threads.patch"
+	rm -f "$LKL/lib/lkl.o"
+fi
+git -C "$LINUX" apply --reverse --check "$SRC/lkl-threads.patch" 2>/dev/null ||
+	{ echo "lkl-threads.patch is neither applied nor applicable"; exit 1; }
+# And the holder of the kernel's one processor at the kernel's priority
+# (lkl-cpu-priority.patch; the hooks are in nx_host.c).
+if git -C "$LINUX" apply --check "$SRC/lkl-cpu-priority.patch" 2>/dev/null; then
+	git -C "$LINUX" apply "$SRC/lkl-cpu-priority.patch"
+	rm -f "$LKL/lib/lkl.o"
+fi
+git -C "$LINUX" apply --reverse --check "$SRC/lkl-cpu-priority.patch" 2>/dev/null ||
+	{ echo "lkl-cpu-priority.patch is neither applied nor applicable"; exit 1; }
 if [ ! -e "$LKL/lib/lkl.o" ]; then
 	make -C "$LKL" CROSS_COMPILE=$CROSS -j"$(nproc)" "$LKL/lib/lkl.o" >"$OUT/kernel.log" 2>&1 ||
 		{ tail -n 40 "$OUT/kernel.log"; exit 1; }
@@ -104,7 +119,7 @@ CFLAGS="-g -O2 -Wall -ffunction-sections $ARCH -D__SWITCH__ -DGX_ARENA_SIZE=(256
 	-I$DEVKITPRO/libnx/include -I$PORTLIBS/include -I$OUT/include -I$SRC/nx -I$SRC \
 	-iquote $OUT/lkl"
 objs=
-for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/host_nx.c \
+for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gpool.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/host_nx.c \
 	"$OUT"/gl_table.c "$SRC"/../nro/source/nx_host.c "$OUT"/lkl/iomem.c "$OUT"/lkl/jmp_buf.c \
 	"$OUT"/lkl/utils.c "$OUT"/lkl/virtio.c "$OUT"/lkl/virtio_net.c "$OUT"/lkl/virtio_blk.c \
 	"$OUT"/lkl/net.c "$OUT"/lkl/fs.c; do
@@ -139,10 +154,12 @@ if [ -n "${DEV:-}" ]; then
 	cp -r "$PC_SYSROOT" "$APP/sysroot"
 	cat >"$APP/programs.txt" <<'EOF'
 # One command per line, offered as a menu. -t traces the syscalls.
+#menu
 /bin/hello
 /bin/threads
 /bin/dl
 /bin/timers
+/bin/rawsvc
 /bin/gles 600
 /bin/net
 /bin/curl -sS -m 60 https://example.com/
@@ -180,14 +197,10 @@ if [ -e "$PC_OUT/chromium-switch.ext4" ]; then
 		echo "[Chromium WINDOW: the test page] $W file:///usr/share/gx/page.html"
 	} >>"$APP/programs.txt"
 fi
-# The whole browser, a trial next to chromium-shell: its own image, and a menu
-# of two to choose from (the first is what runs without a menu).
+# The whole browser, what runs: its own image, and chromium-shell and the
+# browser without the GPU in the menu that holding L or R at the start shows.
 if [ -e "$PC_OUT/chromium-full-switch.ext4" ] && [ -e "$PC_OUT/chromium-full.cmd" ]; then
 	cp "$PC_OUT/chromium-full-switch.ext4" "$APP/chromium-full.ext4"
-	if [ -z "${DEV:-}" ]; then
-		S="-w -b @chromium.ext4 /usr/lib/chromium/chromium-shell --no-sandbox --single-process --no-zygote --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu --ozone-platform=wayland --enable-spatial-navigation --remote-debugging-pipe https://www.google.com/"
-		echo "[Chromium NX (chromium-shell, GPU)] $S" >"$APP/programs.txt"
-	fi
 	# Its profile: an empty filesystem, packed, that the program unpacks
 	# next to itself the first time (profile.ext4, which is then the user's:
 	# nothing here replaces it).
@@ -196,8 +209,22 @@ if [ -e "$PC_OUT/chromium-full-switch.ext4" ] && [ -e "$PC_OUT/chromium-full.cmd
 	# one (what gx says by default) it decodes video on two threads and
 	# keeps its other pools as small.
 	F="-w -b -c3 @chromium-full.ext4 =profile.ext4 $(cat "$PC_OUT/chromium-full.cmd")"
-	echo "[Chromium, the whole browser (GPU)] $F --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu https://www.google.com/" >>"$APP/programs.txt"
-	echo "[Chromium, the whole browser (no GPU)] $F --disable-gpu https://www.google.com/" >>"$APP/programs.txt"
+	# As sites see a phone: the lighter pages (YouTube's m. site among them).
+	# The name has to say Android and Mobile; --use-mobile-user-agent alone
+	# only sets the "mobile" client hint on Linux. The platform hint stays
+	# "Linux" (Chromium has no switch for it).
+	MOBILE="--user-agent=\"Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36\" --use-mobile-user-agent"
+	{
+		echo "[Chromium, the whole browser (GPU)] $F $MOBILE --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu https://www.google.com/"
+		[ -n "${DEV:-}" ] || echo "[Chromium NX (chromium-shell, GPU)] -w -b @chromium.ext4 /usr/lib/chromium/chromium-shell --no-sandbox --single-process --no-zygote --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu --ozone-platform=wayland --enable-spatial-navigation --remote-debugging-pipe https://www.google.com/"
+		echo "[Chromium, the whole browser (no GPU)] $F $MOBILE --disable-gpu https://www.google.com/"
+		# And YouTube's interface for a remote control (sites see a
+		# television), made for weak processors.
+		echo "[YouTube for televisions (GPU)] $F --user-agent=\"Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) Version/6.0 Chrome/154.0.0.0 TV Safari/537.36\" --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu https://www.youtube.com/tv"
+	} >"$APP/programs.txt.new"
+	# In front of what is there already: in a DEV build, the test programs.
+	[ ! -e "$APP/programs.txt" ] || cat "$APP/programs.txt" >>"$APP/programs.txt.new"
+	mv "$APP/programs.txt.new" "$APP/programs.txt"
 fi
 ls -la "$APP"
 echo "copy the contents of gx/dist-nx to the root of the SD card"

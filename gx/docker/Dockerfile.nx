@@ -1,0 +1,8 @@
+# The console's side: devkitA64, libnx and the Switch's libraries (Mesa, FFmpeg
+# with the hardware decoder, libpng, libjpeg-turbo), and what the kernel's
+# build wants.
+FROM devkitpro/devkita64:20260219
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    flex bison bc libelf-dev cpio rsync build-essential python3 git \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /project

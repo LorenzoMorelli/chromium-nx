@@ -1,0 +1,51 @@
+From 992c9de3e5f7996fc6c9541c712f75fc80c0ba7d Mon Sep 17 00:00:00 2001
+From: gx <gx@localhost>
+Date: Tue, 13 Oct 2026 15:09:15 +0200
+Subject: [PATCH] kern: keep x8-x17 of the thread on an invalid SVC
+
+Mesosphere stored xzr for x8-x17 in the exception context of an invalid
+SVC, so a user-mode exception handler could not carry the call out itself:
+the number of a Linux system call is in x8, and x9-x17 are preserved by
+the Linux ABI. gx (a Linux compatibility layer) needs them for the svc #0
+of code it cannot patch. The valid-SVC path is unchanged.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+---
+ .../source/arch/arm64/svc/kern_svc_handlers_asm.s  | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/libraries/libmesosphere/source/arch/arm64/svc/kern_svc_handlers_asm.s b/libraries/libmesosphere/source/arch/arm64/svc/kern_svc_handlers_asm.s
+index a3ee735a2..26980ea9d 100644
+--- a/libraries/libmesosphere/source/arch/arm64/svc/kern_svc_handlers_asm.s
++++ b/libraries/libmesosphere/source/arch/arm64/svc/kern_svc_handlers_asm.s
+@@ -29,6 +29,9 @@ _ZN3ams4kern4arch5arm6412SvcHandler64Ev:
+     str     x11,      [sp, #(EXCEPTION_CONTEXT_X11)]
+     str     x18,      [sp, #(EXCEPTION_CONTEXT_X18)]
+ 
++    /* gx: x8 as the thread had it, for an invalid SVC (see 3: below). */
++    str     x8,       [sp, #(EXCEPTION_CONTEXT_X8)]
++
+     mrs     x8, sp_el0
+     mrs     x9, elr_el1
+     mrs     x10, spsr_el1
+@@ -136,11 +139,12 @@ _ZN3ams4kern4arch5arm6412SvcHandler64Ev:
+     stp     x2,  x3,  [sp, #(EXCEPTION_CONTEXT_X2_X3)]
+     stp     x4,  x5,  [sp, #(EXCEPTION_CONTEXT_X4_X5)]
+     stp     x6,  x7,  [sp, #(EXCEPTION_CONTEXT_X6_X7)]
+-    stp     xzr, xzr, [sp, #(EXCEPTION_CONTEXT_X8_X9)]
+-    stp     xzr, xzr, [sp, #(EXCEPTION_CONTEXT_X10_X11)]
+-    stp     xzr, xzr, [sp, #(EXCEPTION_CONTEXT_X12_X13)]
+-    stp     xzr, xzr, [sp, #(EXCEPTION_CONTEXT_X14_X15)]
+-    stp     xzr, xzr, [sp, #(EXCEPTION_CONTEXT_X16_X17)]
++    /* gx: the thread gets x8-x17 back as they were, not zeroed, so that an
++     * svc #0 (a Linux system call) can be carried out by its user-mode
++     * exception handler. x8-x11 were saved on entry; x12-x17 are untouched. */
++    stp     x12, x13, [sp, #(EXCEPTION_CONTEXT_X12_X13)]
++    stp     x14, x15, [sp, #(EXCEPTION_CONTEXT_X14_X15)]
++    stp     x16, x17, [sp, #(EXCEPTION_CONTEXT_X16_X17)]
+     str          x19, [sp, #(EXCEPTION_CONTEXT_X19)]
+     stp     x20, x21, [sp, #(EXCEPTION_CONTEXT_X20_X21)]
+     stp     x22, x23, [sp, #(EXCEPTION_CONTEXT_X22_X23)]
+-- 
+2.55.0
+

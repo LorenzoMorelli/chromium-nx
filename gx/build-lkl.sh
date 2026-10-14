@@ -5,6 +5,7 @@
 #   docker exec lkl-gx bash /project/gx/build-lkl.sh
 set -eu
 
+SRC=$(cd "$(dirname "$0")" && pwd)
 LINUX=${LINUX:-/work/linux}
 CROSS=aarch64-linux-gnu-
 # UNIX: AF_UNIX sockets and socketpair(), which curl's resolver thread needs.
@@ -19,6 +20,13 @@ WITHOUT="XFS_FS BTRFS_FS BLK_DEV_NVME NVME_CORE IPV6"
 cd "$LINUX"
 build() { make -C tools/lkl CROSS_COMPILE=$CROSS -j"$(nproc)" >/tmp/lkl-build.log 2>&1 ||
 	{ tail -n 40 /tmp/lkl-build.log; exit 1; }; }
+
+# gx's changes to the kernel, once: fewer threads of its own (lkl-threads.patch).
+if git apply --check "$SRC/lkl-threads.patch" 2>/dev/null; then
+	git apply "$SRC/lkl-threads.patch"
+fi
+git apply --reverse --check "$SRC/lkl-threads.patch" 2>/dev/null ||
+	{ echo "lkl-threads.patch is neither applied nor applicable"; exit 1; }
 
 # The first build is what creates .config from the defconfig.
 [ -e .config ] || build

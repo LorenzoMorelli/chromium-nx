@@ -33,12 +33,14 @@ static int ask, wanted, page_action;   /* between wl.c's thread and ours */
 static char pages[MAX_PAGES][128];
 static int page_count;
 static uint64_t ask_deadline;
+static uint64_t tap_check;   /* when to ask whether a touch was on text */
 
 /*
  * What every page is given when Chromium has a window: a way to tell whether
- * what has the focus is text to edit, and a word to us (gxEdit, a binding)
- * when the user touches such text, which is when the keyboard should come up
- * without being asked for.
+ * what has the focus is text to edit, and a note of when the user touched such
+ * text, which is when the keyboard should come up without being asked for: we
+ * ask for that note after each touch (cdp_touched()). Not a binding: its calls
+ * only come with Runtime.enable, which sites that look for robots can tell.
  */
 static const char page_script[] =
 	"(function(){if(window.__gx)return;window.__gx=1;"
@@ -49,23 +51,42 @@ static const char page_script[] =
 	"window.__gxText=function(){var a=document.activeElement;"
 	"while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;return ed(a)};"
 	"document.addEventListener('click',function(v){"
-	"if(v.isTrusted&&v.pointerType=='touch'&&window.__gxText()&&window.gxEdit)gxEdit('touch')},true);"
+	"if(v.isTrusted&&v.pointerType=='touch'&&window.__gxText())window.__gxTap=Date.now()},true);"
 	/* Video is decoded by the processor here, and VP9 and AV1 cost it far
 	 * more than H.264: a page that asks is told they cannot be played, and
 	 * serves H.264 instead (what the h264ify extension does). */
 	"var no=/vp8|vp9|vp09|av01/i;"
+	/* What is put in place of the browser's own functions looks like them
+	 * to a page that checks (sites that look for robots do): the same name,
+	 * and "[native code]" when its source is asked for. */
+	"var W=new WeakMap(),T=Function.prototype.toString;"
+	"Function.prototype.toString=function toString(){return W.has(this)?W.get(this):T.call(this)};"
+	"W.set(Function.prototype.toString,T.call(T));"
+	"function nat(g,f){W.set(g,T.call(f));Object.defineProperty(g,'name',{value:f.name});return g}"
 	/* Nor anything taller than the screen: every picture is copied out of
-	 * the decoder and into the GPU, for nothing if it is then shrunk. */
-	"function tall(t){var m=/height=(\\d+)/.exec(t);return m&&+m[1]>720}"
-	"function not(o,f){var g=o&&o[f];if(g)o[f]=function(t){return no.test(t)||tall(t)?"
-	"(f=='canPlayType'?'':false):g.apply(this,arguments)}}"
+	 * the decoder and into the GPU, for nothing if it is then shrunk. Nor
+	 * more than 30 pictures a second: the screen shows about 45, and a
+	 * video at 60 drops some of them all the time. */
+	"function tall(t){var m=/height=(\\d+)/.exec(t),r=/framerate=([\\d.]+)/.exec(t);"
+	"return m&&+m[1]>720||r&&+r[1]>30}"
+	"function not(o,f){var g=o&&o[f];if(g)o[f]=nat(function(t){return no.test(t)||tall(t)?"
+	"(f=='canPlayType'?'':false):g.apply(this,arguments)},g)}"
 	"not(window.MediaSource,'isTypeSupported');not(window.ManagedMediaSource,'isTypeSupported');"
 	"not(HTMLMediaElement.prototype,'canPlayType');"
 	"var mc=navigator.mediaCapabilities,di=mc&&mc.decodingInfo;"
-	"if(di)mc.decodingInfo=function(c){var v=c&&c.video;"
-	"if(v&&(no.test(v.contentType)||v.height>720))"
+	"if(di)mc.decodingInfo=nat(function(c){var v=c&&c.video;"
+	"if(v&&(no.test(v.contentType)||v.height>720||v.framerate>30))"
 	"return Promise.resolve({supported:false,smooth:false,powerEfficient:false});"
-	"return di.apply(this,arguments)}"
+	"return di.apply(this,arguments)},di)"
+	/* And the same for video that is encrypted: a site with DRM asks for
+	 * the formats it would use with requestMediaKeySystemAccess, which
+	 * gets them with the others taken out, and refuses if none is left. */
+	";var ka=navigator.requestMediaKeySystemAccess;"
+	"if(ka)navigator.requestMediaKeySystemAccess=nat(function(k,cs){var l=[].slice.call(cs||[]).map(function(c){"
+	"var v=c.videoCapabilities;if(!v||!v.length)return c;"
+	"v=v.filter(function(x){return!no.test(x.contentType||'')&&!tall(x.contentType||'')});"
+	"return v.length?Object.assign({},c,{videoCapabilities:v}):null}).filter(Boolean);"
+	"return l.length?ka.call(this,k,l):Promise.reject(new DOMException('Unsupported keySystem or supportedConfigurations.','NotSupportedError'))},ka)"
 	"})()";
 static char session[128];   /* the page we are attached to, once we are */
 
@@ -285,8 +306,6 @@ static void handle_window_message(const char *message)
 			return;
 		strcpy(pages[slot], id);
 		json_escape(script, sizeof(script), page_script);
-		send_command(id, "Runtime.enable", "{}");
-		send_command(id, "Runtime.addBinding", "{\"name\":\"gxEdit\"}");
 		send_command(id, "Page.enable", "{}");
 		snprintf(params, sizeof(params), "{\"source\":\"%s\"}", script);
 		send_command(id, "Page.addScriptToEvaluateOnNewDocument", params);
@@ -302,8 +321,7 @@ static void handle_window_message(const char *message)
 		for (int i = 0; i < MAX_PAGES; i++)
 			if (!strcmp(pages[i], id))
 				pages[i][0] = 0;
-	} else if (strstr(message, "\"method\":\"Runtime.bindingCalled\"") &&
-		   strstr(message, "\"name\":\"gxEdit\"")) {
+	} else if (strstr(message, "\"value\":\"gx-tap-text\"")) {
 		__atomic_store_n(&wanted, CDP_KEYBOARD, __ATOMIC_SEQ_CST);
 	} else if (ask_deadline && strstr(message, "\"value\":\"gx-text\"")) {
 		/* Only while the question is open: an answer that comes after
@@ -503,6 +521,16 @@ static void cdp_thread(void *arg)
 				page_command("Runtime.evaluate", params);
 				ask_deadline = host_now_ns() + 500000000ULL;
 			}
+			/* After a touch: was it on text? The page notes it when
+			 * the click comes, a moment after the finger is lifted. */
+			if (__atomic_load_n(&tap_check, __ATOMIC_SEQ_CST) &&
+			    host_now_ns() > __atomic_load_n(&tap_check, __ATOMIC_SEQ_CST)) {
+				__atomic_store_n(&tap_check, 0, __ATOMIC_SEQ_CST);
+				snprintf(params, sizeof(params), "{\"expression\":\"(function(){var t=window.__gxTap;"
+					 "window.__gxTap=0;return %s&&t&&Date.now()-t<3000?'gx-tap-text':'gx-tap-none'})()\","
+					 "\"returnByValue\":true}", seen);
+				page_command("Runtime.evaluate", params);
+			}
 			if (ask_deadline && host_now_ns() > ask_deadline) {
 				ask_deadline = 0;
 				__atomic_store_n(&wanted, CDP_ENTER, __ATOMIC_SEQ_CST);
@@ -530,6 +558,12 @@ int cdp_activate(void)
 		return 0;
 	__atomic_store_n(&ask, 1, __ATOMIC_SEQ_CST);
 	return 1;
+}
+
+void cdp_touched(void)
+{
+	if (window && page_count)
+		__atomic_store_n(&tap_check, host_now_ns() + 400000000ULL, __ATOMIC_SEQ_CST);
 }
 
 int cdp_page(int what)

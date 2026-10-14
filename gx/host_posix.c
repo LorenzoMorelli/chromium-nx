@@ -52,6 +52,8 @@ static const char *export_spec;
 /* ---------- memory ---------- */
 
 static char *reserved;
+static size_t reserved_len;
+static void records_init(void);
 
 /* None here, unless GX_HOLES asks for the kind the Switch has, to try them:
  * 4 GB taken out at 6 GB, and 30 GB at 40 GB. */
@@ -77,6 +79,8 @@ void *host_reserve(size_t *len)
 		*len = (size_t)atol(limit) << 30;
 	p = mmap(NULL, *len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	reserved = p == MAP_FAILED ? NULL : p;
+	reserved_len = *len;
+	records_init();
 	return reserved;
 }
 
@@ -87,14 +91,141 @@ static int writable_and_executable(int prot)
 	return (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC);
 }
 
+/*
+ * GX_RECORDS=<MB>: the Switch's pool of that size, counted. Each committed
+ * page is given a page of the pool as host_nx.c gives it (gpool.c), and the
+ * records the console's kernel would keep are what GX_MEM_REPORT shows: one
+ * per run of pages mapped alike by the same call, and one per run of the
+ * pool's pages that one call mapped, or that are free: the kernel merges none
+ * of what separate calls mapped. Memory past the pool is refused, as there.
+ */
+static struct gpool records_pool;
+static uint32_t *records_src;   /* page of the pool + 1, per page of the arena */
+static uint8_t *records_prot;
+static uint32_t *records_piece, *records_pool_piece, records_calls;   /* the call that mapped it */
+static size_t records_lo = SIZE_MAX, records_hi, records_peak;
+static pthread_mutex_t records_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void records_init(void)
+{
+	const char *mb = getenv("GX_RECORDS");
+	size_t pages = reserved_len / GX_PAGE;
+
+	if (!mb || !reserved)
+		return;
+	records_src = calloc(pages, sizeof(*records_src));
+	records_prot = calloc(pages, 1);
+	records_piece = calloc(pages, sizeof(*records_piece));
+	records_pool_piece = calloc(((size_t)atol(mb) << 20) / GX_PAGE, sizeof(*records_pool_piece));
+	if (!records_src || !records_prot || !records_piece || !records_pool_piece ||
+	    gpool_init(&records_pool, ((size_t)atol(mb) << 20) / GX_PAGE)) {
+		records_src = NULL;
+		return;
+	}
+}
+
+static size_t records_count(size_t *guest, size_t *heap)
+{
+	size_t runs = 0, pool_runs = 0;
+
+	for (size_t p = records_lo; p < records_hi; p++)
+		runs += records_src[p] && (!p || records_piece[p] != records_piece[p - 1] ||
+					   records_prot[p] != records_prot[p - 1]);
+	for (size_t p = 0; p < records_pool.pages; p++)
+		pool_runs += !p || records_pool_piece[p] != records_pool_piece[p - 1];
+	*guest = runs;
+	*heap = pool_runs;
+	/* GX_RECORDS_SIZES: and of what they are. */
+	if (getenv("GX_RECORDS_SIZES")) {
+		/* By size (pages: 1, 2-15, 16-63, 64-255, 256 and more) and protection. */
+		unsigned long by[5][8] = { { 0 } };
+
+		for (size_t p = records_lo, q; p < records_hi; p = q) {
+			for (q = p + 1; q < records_hi && records_src[q] && records_piece[q] == records_piece[p] &&
+					records_prot[q] == records_prot[p]; q++)
+				;
+			if (!records_src[p])
+				continue;
+			by[q - p == 1 ? 0 : q - p < 16 ? 1 : q - p < 64 ? 2 : q - p < 256 ? 3 : 4][records_prot[p] & 7]++;
+		}
+		for (int i = 0; i < 5; i++)
+			host_log("gx:   records of %s pages: none %lu, r %lu, rw %lu, rx %lu\n",
+				 (const char *[]){ "1", "2-15", "16-63", "64-255", "256+" }[i],
+				 by[i][0], by[i][1], by[i][3], by[i][5]);
+	}
+	return runs + pool_runs;
+}
+
+static int records_commit(void *addr, size_t len, int prot)
+{
+	size_t first = ((char *)addr - reserved) / GX_PAGE, n = len / GX_PAGE, done = 0;
+
+	pthread_mutex_lock(&records_lock);
+	if (n > records_pool.free) {
+		pthread_mutex_unlock(&records_lock);
+		host_log("gx: out of guest memory (%lu KB asked, %lu KB left)\n",
+			 (unsigned long)(len >> 10), (unsigned long)(records_pool.free * 4));
+		return -1;
+	}
+	while (done < n) {
+		size_t src = 0, run = gpool_take(&records_pool, n - done, &src);
+
+		records_calls++;
+		for (size_t i = 0; i < run; i++) {
+			records_src[first + done + i] = src + i + 1;
+			records_prot[first + done + i] = prot;
+			records_piece[first + done + i] = records_calls;
+			records_pool_piece[src + i] = records_calls;
+		}
+		done += run;
+	}
+	if (first < records_lo)
+		records_lo = first;
+	if (first + n > records_hi)
+		records_hi = first + n;
+	pthread_mutex_unlock(&records_lock);
+	return 0;
+}
+
+static void records_protect(void *addr, size_t len, int prot)
+{
+	size_t first = ((char *)addr - reserved) / GX_PAGE;
+
+	memset(&records_prot[first], prot, len / GX_PAGE);
+}
+
+static void records_decommit(void *addr, size_t len)
+{
+	size_t first = ((char *)addr - reserved) / GX_PAGE, n = len / GX_PAGE;
+
+	pthread_mutex_lock(&records_lock);
+	for (size_t p = first; p < first + n; p++) {
+		if (records_src[p]) {
+			gpool_give(&records_pool, records_src[p] - 1, 1);
+			records_pool_piece[records_src[p] - 1] = 0;
+			records_src[p] = 0;
+			records_piece[p] = 0;
+		}
+	}
+	pthread_mutex_unlock(&records_lock);
+}
+
 int host_commit(void *addr, size_t len, int prot)
 {
-	return writable_and_executable(prot) ? -1 : mprotect(addr, len, prot);
+	if (writable_and_executable(prot))
+		return -1;
+	if (records_src && records_commit(addr, len, prot))
+		return -1;
+	return mprotect(addr, len, prot);
 }
 
 int host_protect(void *addr, size_t len, int prot)
 {
-	return writable_and_executable(prot) ? -1 : mprotect(addr, len, prot);
+	if (writable_and_executable(prot))
+		return -1;
+	if (records_src)
+		records_protect(addr, len, prot);
+	return mprotect(addr, len, prot);
 }
 
 int host_decommit(void *addr, size_t len)
@@ -103,6 +234,8 @@ int host_decommit(void *addr, size_t len)
 	void *p = mmap(addr, len, PROT_NONE,
 		       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
 
+	if (records_src)
+		records_decommit(addr, len);
 	return p == MAP_FAILED ? -1 : 0;
 }
 
@@ -178,6 +311,12 @@ int host_thread_start(void (*fn)(void *), void *arg)
 void host_thread_exit(void) { pthread_exit(NULL); }
 void host_yield(void) { sched_yield(); }
 
+/* The console gives its threads priorities by name (host_nx.c); here the
+ * kernel's scheduler is fair enough. */
+void host_thread_named(uint64_t thread, const char *name) {}
+void host_thread_scheduling(uint64_t thread, int policy) {}
+void host_thread_drawing(void) {}
+
 uint64_t host_thread_self(void) { return (uint64_t)pthread_self(); }
 
 uint64_t host_thread_cpu_ns(uint64_t thread)
@@ -188,6 +327,46 @@ uint64_t host_thread_cpu_ns(uint64_t thread)
 	if (pthread_getcpuclockid((pthread_t)thread, &clock) || clock_gettime(clock, &ts))
 		return 0;
 	return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+/* A thread's pc, read by a signal sent to it: under qemu-user the handler is
+ * given the guest's registers, those of the code the thread was running. */
+static volatile uint64_t sampled_pc, sampled_lr;
+static volatile int sampled;
+
+static void sample_registers(int sig, siginfo_t *info, void *context)
+{
+	ucontext_t *uc = context;
+
+	(void)sig;
+	(void)info;
+	sampled_pc = uc->uc_mcontext.pc;
+	sampled_lr = uc->uc_mcontext.regs[30];
+	__atomic_store_n(&sampled, 1, __ATOMIC_SEQ_CST);
+}
+
+uint64_t host_thread_pc(uint64_t thread, uint64_t *lr)
+{
+	static int installed;
+	struct timespec ms = { 0, 1000000 };
+
+	*lr = 0;
+	if (!installed++) {
+		struct sigaction sa = { 0 };
+
+		sa.sa_sigaction = sample_registers;
+		sa.sa_flags = SA_SIGINFO | SA_RESTART;
+		sigaction(SIGUSR2, &sa, NULL);
+	}
+	__atomic_store_n(&sampled, 0, __ATOMIC_SEQ_CST);
+	if (pthread_kill((pthread_t)thread, SIGUSR2))
+		return 0;
+	for (int i = 0; i < 200 && !__atomic_load_n(&sampled, __ATOMIC_SEQ_CST); i++)
+		nanosleep(&ms, NULL);
+	if (!sampled)
+		return 0;
+	*lr = sampled_lr;
+	return sampled_pc;
 }
 
 static int profile_mounted;
@@ -286,6 +465,15 @@ void host_random(void *buf, size_t len)
 		if (n > 0)
 			done += n;
 	}
+}
+
+/* No screen here: refreshes made up at 60 a second, on the clock. */
+uint64_t host_vblank(uint64_t *when)
+{
+	uint64_t now = host_now_ns(), count = now / 16666667ULL;
+
+	*when = count * 16666667ULL;
+	return count;
 }
 
 uint64_t host_now_ns(void)
@@ -1044,6 +1232,46 @@ static void populate_root(void)
 		lkl_sys_mknod(nodes[i].path, LKL_S_IFCHR | 0666, 1 << 8 | nodes[i].minor);
 }
 
+/* GX_MEM_REPORT=<seconds>: the guest's memory in the log every so often, and
+ * what this process holds of the machine's (with qemu-user, its own too). */
+static void *report_memory(void *arg)
+{
+	unsigned seconds = (unsigned)(long)arg;
+
+	for (;;) {
+		long pages = 0, resident = 0;
+		FILE *f = fopen("/proc/self/statm", "r");
+
+		sleep(seconds);
+		if (f) {
+			if (fscanf(f, "%ld %ld", &pages, &resident) != 2)
+				resident = 0;
+			fclose(f);
+		}
+		host_log("gx: process: %ld MB resident\n", resident * (sysconf(_SC_PAGESIZE) >> 10) >> 10);
+		/* And the threads: where each is, for a browser that has stopped
+		 * drawing (the report with the pictures never comes then). */
+		gx_report_threads();
+		if (records_src) {
+			size_t guest, heap, all;
+
+			pthread_mutex_lock(&records_lock);
+			all = records_count(&guest, &heap);
+			if (all > records_peak)
+				records_peak = all;
+			host_log("gx: kernel records, as on the Switch: %lu (%lu guest, %lu heap), %lu at most; "
+				 "%lu MB of the pool free\n", (unsigned long)all, (unsigned long)guest,
+				 (unsigned long)heap, (unsigned long)records_peak,
+				 (unsigned long)(records_pool.free >> 8));
+			pthread_mutex_unlock(&records_lock);
+		}
+		gmem_report();
+		gx_report_kernel_memory();
+		gx_report_threads();
+	}
+	return NULL;
+}
+
 int main(int argc, char **argv)
 {
 	static char *guest_env[32] = {
@@ -1089,6 +1317,11 @@ int main(int argc, char **argv)
 	if (stat(argv[arg], &root)) {
 		fprintf(stderr, "gx: cannot read %s\n", argv[arg]);
 		return 1;
+	}
+	if (getenv("GX_MEM_REPORT")) {
+		pthread_t reporter;
+
+		pthread_create(&reporter, NULL, report_memory, (void *)(long)atoi(getenv("GX_MEM_REPORT")));
 	}
 	ret = lkl_init(&lkl_host_ops);
 	if (!ret && net && (net_id = net_add()) < 0)

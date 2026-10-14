@@ -48,6 +48,9 @@ int cdp_start(int window);
  * CDP_ENTER, and CDP_NONE the rest of the time. */
 int cdp_activate(void);
 int cdp_wanted(void);
+/* The user lifted a finger from the page: if it was on text, cdp_wanted()
+ * says CDP_KEYBOARD a moment later. */
+void cdp_touched(void);
 /* Has the page go back (CDP_BACK), load again (CDP_RELOAD), or take the
  * keyboard back from the address above it (CDP_NAVIGATE); returns 0 if there
  * is no one to tell. */

@@ -1,0 +1,25 @@
+diff --git a/kernel/workqueue.c b/kernel/workqueue.c
+index 9949ffad8..a2bb5e79f 100644
+--- a/kernel/workqueue.c
++++ b/kernel/workqueue.c
+@@ -109,7 +109,7 @@ enum wq_internal_consts {
+ 	BUSY_WORKER_HASH_ORDER	= 6,		/* 64 pointers */
+ 
+ 	MAX_IDLE_WORKERS_RATIO	= 4,		/* 1/4 of busy can be idle */
+-	IDLE_WORKER_TIMEOUT	= 300 * HZ,	/* keep idle ones for 5 mins */
++	IDLE_WORKER_TIMEOUT	= 10 * HZ,	/* keep idle ones for 10 s: each is a host thread */
+ 
+ 	MAYDAY_INITIAL_TIMEOUT  = HZ / 100 >= 2 ? HZ / 100 : 2,
+ 						/* call for help after 10ms
+@@ -5532,7 +5532,10 @@ static int init_rescuer(struct workqueue_struct *wq)
+ 
+ 	lockdep_assert_held(&wq_pool_mutex);
+ 
+-	if (!(wq->flags & WQ_MEM_RECLAIM))
++	/* No rescuers in a library kernel: each would be a thread of the
++	 * host, which may have few to give, for memory pressure that only the
++	 * host sees. */
++	if (!(wq->flags & WQ_MEM_RECLAIM) || IS_ENABLED(CONFIG_LKL))
+ 		return 0;
+ 
+ 	rescuer = alloc_worker(NUMA_NO_NODE);

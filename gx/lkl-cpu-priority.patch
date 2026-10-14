@@ -1,0 +1,45 @@
+diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
+index 4afab4817..969de238d 100644
+--- a/arch/lkl/kernel/cpu.c
++++ b/arch/lkl/kernel/cpu.c
+@@ -53,6 +53,16 @@ struct lkl_cpu {
+ 	struct lkl_sem *shutdown_sem;
+ } cpu;
+ 
++/*
++ * gx: what the host does when a thread takes the CPU, gives it up, or hands
++ * it to another (nx_host.c raises the holder's priority: the kernel is one
++ * processor, and a holder waiting its turn on the host's scheduler holds
++ * everyone). Nothing, where the host does not care.
++ */
++void __attribute__((weak)) lkl_cpu_hook_taken(void) {}
++void __attribute__((weak)) lkl_cpu_hook_released(void) {}
++void __attribute__((weak)) lkl_cpu_hook_handed(lkl_thread_t to) {}
++
+ static int __cpu_try_get_lock(int n)
+ {
+ 	lkl_thread_t self;
+@@ -89,6 +99,7 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
+ 	if (cpu.count > 1)
+ 		lkl_bug("bad count while changing owner\n");
+ 	cpu.owner = owner;
++	lkl_cpu_hook_handed(owner);
+ 	lkl_ops->mutex_unlock(cpu.lock);
+ }
+ 
+@@ -96,6 +107,7 @@ int lkl_cpu_get(void)
+ {
+ 	int ret;
+ 
++	lkl_cpu_hook_taken();   /* gx: from the asking, waiting included */
+ 	ret = __cpu_try_get_lock(1);
+ 
+ 	while (ret == 0) {
+@@ -145,6 +157,7 @@ void lkl_cpu_put(void)
+ 	}
+ 
+ 	cpu.owner = 0;
++	lkl_cpu_hook_released();
+ 
+ 	lkl_ops->mutex_unlock(cpu.lock);
+ }

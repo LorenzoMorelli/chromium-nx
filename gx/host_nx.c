@@ -4,8 +4,10 @@
  *
  * On the SD card:
  *   sdmc:/gx/sysroot/      copied to the root of the LKL filesystem
- *   sdmc:/gx/programs.txt  one command per line, offered as a menu, under the
- *                          name in brackets if it starts with one. Before the
+ *   sdmc:/gx/programs.txt  one command per line: the first runs, the others
+ *                          are a menu when L or R is held at the start (always
+ *                          with a line "#menu"), each under the name in
+ *                          brackets if it starts with one. Before the
  *                          program: -t traces the guest's syscalls, -b gives
  *                          a headless Chromium the screen and the controls
  *                          (cdp.c; the keys are at host_input()), -w is a
@@ -83,11 +85,25 @@
 #define THREAD_STACK (1UL << 20)
 /* The only priority Horizon time-slices: guest threads may spin. */
 #define GUEST_PRIO 0x3B
+/*
+ * Above it, for the few threads of the browser that the picture and the
+ * sound depend on, by their names: Horizon lets a thread of a higher
+ * priority run the moment it is ready, where one of the guest's priority
+ * waits its turn among the others, a slice of 10 ms at a time, behind the
+ * page's scripts. Below the host's own (the timer 0x20, the sound 0x2B, the
+ * kernel and the display 0x2C). The sound first, then what draws.
+ */
+void nx_thread_base_priority(Handle handle, s32 prio);   /* nx_host.c: the boost table */
+#define AUDIO_PRIO 0x2D
+#define DRAWING_PRIO 0x31
 
 static Mutex print_lock, mem_lock, screen_lock;
 static FILE *log_file;
 static volatile int finished;
+static volatile int faulted;     /* a thread died in a fault and is parked */
+static volatile int kernel_up;   /* lkl_start_kernel() has returned */
 static volatile int console_on = 1;   /* changed under screen_lock */
+static volatile Handle screen_owner;  /* who has screen_lock for the console */
 
 /*
  * The console and whoever takes the screen from it. The console draws under
@@ -95,23 +111,31 @@ static volatile int console_on = 1;   /* changed under screen_lock */
  * (which happens, for a reason still unknown), the thread that draws stops
  * for good inside libnx, lock in hand, and nothing else may depend on it.
  */
+void __appExit(void);   /* libnx's (weak): closes the services main() opened */
+
 static void console_off(void)
 {
-	int locked = 0;
+	int locked = 0, printing = 0;
 
+	/* First the lock of the writes: a write to the console that was under
+	 * way when the console went (its framebuffer freed under it) ended in
+	 * a fault, or in libnx giving up inside the write, lock in hand, and
+	 * every later write waiting for it. The writes see console_on under
+	 * this lock, so none starts on a console that is gone. */
+	for (int i = 0; i < 100 && !(printing = mutexTryLock(&print_lock)); i++)
+		svcSleepThread(10000000ULL);
 	for (int i = 0; i < 50 && !(locked = mutexTryLock(&screen_lock)); i++)
 		svcSleepThread(10000000ULL);
+	console_on = 0;
 	if (!locked) {
 		/* The thread that draws is stuck: take the window as it is. */
-		console_on = 0;
 		nwindowReleaseBuffers(nwindowGetDefault());
-		return;
-	}
-	if (console_on) {
-		console_on = 0;
+	} else {
 		consoleExit(NULL);
+		mutexUnlock(&screen_lock);
 	}
-	mutexUnlock(&screen_lock);
+	if (printing)
+		mutexUnlock(&print_lock);
 }
 
 static void console_back(void)
@@ -130,13 +154,26 @@ static void console_back(void)
 /* Where the thread that has print_lock is, for the watchdog to tell when it
  * never lets go: 1 the console, 2 the log, 3 the card. */
 static volatile int print_stage;
+static volatile Handle print_owner;   /* the thread that has print_lock */
 
 void host_console_write(int fd, const void *buf, size_t len)
 {
 	mutexLock(&print_lock);
+	print_owner = threadGetCurHandle();
 	print_stage = 1;
-	if (console_on)
-		fwrite(buf, 1, len, stdout);
+	/* Under screen_lock as well: libnx's console takes a framebuffer for
+	 * a line it prints and consoleUpdate() (the display thread) takes one
+	 * for the screen, and the two together now and then got none, which
+	 * libnx takes as fatal (0x2b59). First print_lock, then screen_lock:
+	 * as console_off() has them. */
+	if (console_on) {
+		mutexLock(&screen_lock);
+		screen_owner = threadGetCurHandle();
+		if (console_on)
+			fwrite(buf, 1, len, stdout);
+		screen_owner = 0;
+		mutexUnlock(&screen_lock);
+	}
 	print_stage = 2;
 	if (log_file) {
 		static u64 synced;
@@ -160,6 +197,7 @@ void host_console_write(int fd, const void *buf, size_t len)
 		}
 	}
 	print_stage = 0;
+	print_owner = 0;
 	mutexUnlock(&print_lock);
 }
 
@@ -236,8 +274,8 @@ static int set_page(size_t p, uint32_t src, uint8_t flags)
 	(*l)->flags[p % LEAF_PAGES] = flags;
 	return 0;
 }
-static uint8_t *pool, *pool_used;
-static size_t pool_pages, pool_hint, pool_free;
+static uint8_t *pool;
+static struct gpool pages_of_pool;
 static Handle self;
 
 /*
@@ -404,9 +442,7 @@ void *host_reserve(size_t *len)
 		host_log("gx: not enough memory for the guest\n");
 		return NULL;
 	}
-	pool_pages = pool_free = size / GX_PAGE;
-	pool_used = calloc(pool_pages, 1);
-	if (!pool_used)
+	if (gpool_init(&pages_of_pool, size / GX_PAGE))
 		return NULL;
 	self = envGetOwnProcessHandle();
 	host_log("gx: %lu MB for the guest, %lu MB for shared memory\n",
@@ -416,71 +452,8 @@ void *host_reserve(size_t *len)
 
 static size_t page_of(void *addr) { return ((uint8_t *)addr - arena) / GX_PAGE; }
 
-/* Finds free pool pages, n at most and in one piece. Large pieces come from
- * the top of the pool, at places that are multiples of their usual size, and
- * small ones from the bottom: memory that is given back in pieces of every
- * size otherwise leaves the pool, and with it the heap it is made of, cut
- * into thousands of runs the kernel keeps a record of each. */
-#define POOL_LARGE 64   /* pages: the unit data is committed by (gmem.c) */
-
-static size_t pool_take(size_t n, size_t *first)
-{
-	if (n >= POOL_LARGE && n <= pool_pages) {
-		/* All of it in one run, the highest there is; in pieces as for
-		 * small ones if the pool has no such run left. */
-		for (size_t p = (pool_pages - n) & ~(size_t)(POOL_LARGE - 1);; p -= POOL_LARGE) {
-			if (!pool_used[p] && !pool_used[p + n - 1] && !memchr(&pool_used[p], 1, n)) {
-				memset(&pool_used[p], 1, n);
-				pool_free -= n;
-				*first = p;
-				return n;
-			}
-			if (p < POOL_LARGE)
-				break;
-		}
-	}
-	/* A small piece: the lowest run that holds all of it. Taking whatever
-	 * came first, a page here and three there, made one mapping of every
-	 * crumb: a browser had 1300 of them after a while, two records each. */
-	while (pool_hint < pool_pages && pool_used[pool_hint])
-		pool_hint++;
-	for (size_t p = pool_hint; p + n <= pool_pages;) {
-		const uint8_t *used = memchr(&pool_used[p], 1, n);
-
-		if (!used) {
-			memset(&pool_used[p], 1, n);
-			pool_free -= n;
-			*first = p;
-			return n;
-		}
-		/* On to the next free page after what is in the way. */
-		p = used - pool_used + 1;
-		while (p < pool_pages && pool_used[p])
-			p++;
-	}
-	/* No such run: in pieces, lowest first. */
-	for (size_t p = pool_hint; p < pool_pages; p++) {
-		size_t run = 0;
-
-		if (pool_used[p])
-			continue;
-		while (run < n && p + run < pool_pages && !pool_used[p + run])
-			run++;
-		memset(&pool_used[p], 1, run);
-		pool_free -= run;
-		*first = p;
-		return run;
-	}
-	return 0;
-}
-
-static void pool_give(size_t first, size_t n)
-{
-	memset(&pool_used[first], 0, n);
-	pool_free += n;
-	if (first < pool_hint)
-		pool_hint = first;
-}
+static size_t pool_take(size_t n, size_t *first) { return gpool_take(&pages_of_pool, n, first); }
+static void pool_give(size_t first, size_t n) { gpool_give(&pages_of_pool, first, n); }
 
 /* The pages from p on that share flags and are backed by consecutive pool
  * pages, n at most: what one call to the kernel can cover. */
@@ -577,23 +550,47 @@ static int set_protection(size_t p, size_t n, int prot)
 static volatile unsigned long kernel_blocks;
 #define KERNEL_BLOCKS_MAX 8500
 
+/* The kernel's records of this process, by kind: what report_kernel_use()
+ * says, and what the guard of host_commit() goes by. */
+struct kernel_use {
+	unsigned long blocks, code, shared, heap;
+	/* The guest's, by size (up to 16 KB, 256 KB, 2 MB, and above) and by
+	 * what may be done with them (nothing, read, write, run). */
+	unsigned long sizes[4], perms[4];
+};
+
+static void count_kernel_use(struct kernel_use *u);
+
 int host_commit(void *addr, size_t len, int prot)
 {
 	size_t first = page_of(addr), n = len / GX_PAGE, done = 0;
 	int ret = 0;
 
 	if (kernel_blocks > KERNEL_BLOCKS_MAX) {
+		/* The number only grows between counts: count again before
+		 * refusing, though not at every call (a count asks the kernel
+		 * about every record). */
+		static u64 counted_at;
 		static int said;
+		u64 now = armGetSystemTick();
 
-		if (!said++)
-			host_log("gx: the kernel is short of memory records (%lu): no more memory "
-				 "for the guest\n", kernel_blocks);
-		return -1;
+		if (now - counted_at > armNsToTicks(100000000ULL)) {
+			struct kernel_use u;
+
+			counted_at = now;
+			count_kernel_use(&u);
+		}
+		if (kernel_blocks > KERNEL_BLOCKS_MAX) {
+			if (!said++)
+				host_log("gx: the kernel is short of memory records (%lu): no more memory "
+					 "for the guest\n", kernel_blocks);
+			return -1;
+		}
 	}
 	mutexLock(&mem_lock);
-	if (n > pool_free) {
+	if (n > pages_of_pool.free) {
 		host_log("gx: out of guest memory (%lu KB asked, %lu KB left)\n",
-			 (unsigned long)(len >> 10), (unsigned long)(pool_free * 4));
+			 (unsigned long)(len >> 10), (unsigned long)(pages_of_pool.free * 4));
 		ret = -1;
 	}
 	while (!ret && done < n) {
@@ -826,6 +823,170 @@ static void know_thread(Handle handle, const char *what)
 	}
 }
 
+/* The guest's threads by name: the priorities above. */
+void host_thread_named(uint64_t thread, const char *name)
+{
+	static const struct { const char *name; int prio; } named[] = {
+		{ "AudioThread", AUDIO_PRIO }, { "AudioOutputDevice", AUDIO_PRIO },
+		{ "Chrome_InProcGp", DRAWING_PRIO }, { "VizCompositorTh", DRAWING_PRIO },
+		{ "Compositor", DRAWING_PRIO }, { "Media", DRAWING_PRIO },
+		{ "CompositorTileW", DRAWING_PRIO },
+	};
+
+	for (size_t i = 0; i < sizeof(named) / sizeof(named[0]); i++)
+		if (!strcmp(name, named[i].name)) {
+			nx_thread_base_priority((Handle)thread, named[i].prio);
+			svcSetThreadPriority((Handle)thread, named[i].prio);
+			return;
+		}
+}
+
+
+
+void host_thread_drawing(void)
+{
+	nx_thread_base_priority(threadGetCurHandle(), DRAWING_PRIO);
+	svcSetThreadPriority(threadGetCurHandle(), DRAWING_PRIO);
+}
+
+/* A thread that asks for real time (the browser does for its sound). */
+void host_thread_scheduling(uint64_t thread, int policy)
+{
+	if (policy == 1 || policy == 2) {   /* SCHED_FIFO, SCHED_RR */
+		nx_thread_base_priority((Handle)thread, AUDIO_PRIO);
+		svcSetThreadPriority((Handle)thread, AUDIO_PRIO);
+	}
+}
+
+/*
+ * How long a thread of the guest's priority waits to run: one that sleeps
+ * 10 ms at a time, and notes how late it wakes. Reported every 10 s.
+ */
+static u64 oversleep_worst_ns, oversleep_sum_ns, oversleeps;
+
+/*
+ * Hitches: a video is playing (a picture was handed out lately) and the
+ * screen has not changed for 60 ms. Where the threads that draw are at that
+ * moment, one look per hitch, the first few of every 10 s: in which system
+ * call, or at what place of which image (gx.map, or Chromium's symbols, name
+ * the place).
+ */
+extern char _start[];      /* where gx is loaded: offsets into gx.map */
+static u64 gl_last_swap;   /* defined with the screen, below */
+static u64 audio_last_write;
+static u64 run_started;
+#define HITCH_SAMPLES 6
+static struct {
+	u64 at, since_swap;
+	char text[240];
+} hitches[HITCH_SAMPLES];
+static int hitch_count;
+static u64 hitch_seen_swap;
+
+static void describe_thread(const char *name, char *out, size_t room)
+{
+	for (int i = 0; i < GX_MAX_THREADS; i++) {
+		struct gx_thread *t = gx_tp_tab[i].guest_tp != ~0UL ? gx_tp_tab[i].thread : NULL;
+		uint64_t pc, lr, base = 0;
+
+		if (!t || !t->host_id || strcmp(t->name, name))
+			continue;
+		/* Only what the thread's own record says (its system call, if
+		 * in one): reading its registers would pause it, a hitch of
+		 * ours on top of the one looked at. */
+		(void)pc; (void)lr; (void)base;
+		if (t->nr >= 0)
+			snprintf(out, room, " %s:sys%ld", name, (long)t->nr);
+		else
+			snprintf(out, room, " %s:own", name);
+		return;
+	}
+}
+
+static void sample_hitch(u64 now)
+{
+	static const char *const drawing[] = { "Chrome_InProcGp", "VizCompositorTh", "Compositor", "Media", "chromium" };
+	u64 last = gl_last_swap ? armTicksToNs(gl_last_swap) : 0;
+	size_t used = 0;
+
+	/* Playing: sound was written in the last second (a video decoded by
+	 * the CDM itself never reaches video.c), or a picture was. */
+	int playing = (audio_last_write && now - armTicksToNs(audio_last_write) < 1000000000ULL) ||
+		      video_frame_interval(now);
+
+	if (!last || !playing || now - last < 60000000ULL ||
+	    last == hitch_seen_swap || hitch_count >= HITCH_SAMPLES)
+		return;
+	hitch_seen_swap = last;
+	hitches[hitch_count].at = now - armTicksToNs(run_started);
+	hitches[hitch_count].since_swap = now - last;
+	hitches[hitch_count].text[0] = 0;
+	for (size_t i = 0; i < sizeof(drawing) / sizeof(drawing[0]) && used < sizeof(hitches[0].text) - 1; i++) {
+		describe_thread(drawing[i], hitches[hitch_count].text + used, sizeof(hitches[0].text) - used);
+		used = strlen(hitches[hitch_count].text);
+	}
+	hitch_count++;
+}
+
+static void hitch_report(void)
+{
+	for (int i = 0; i < hitch_count; i++)
+		host_log("gx: hitch at %lu.%lu s, %lu ms after the last picture:%s\n",
+			 (unsigned long)(hitches[i].at / 1000000000), (unsigned long)(hitches[i].at / 100000000 % 10),
+			 (unsigned long)(hitches[i].since_swap / 1000000), hitches[i].text);
+	hitch_count = 0;
+}
+
+static u64 kernel_oversleep_worst_ns;
+
+static void kernel_latency_probe(void *arg)
+{
+	struct __lkl__kernel_timespec ts = { .tv_sec = 0, .tv_nsec = 10000000 };
+
+	while (!kernel_up)
+		svcSleepThread(100000000ULL);
+	for (;;) {
+		u64 before = armGetSystemTick(), late;
+
+		lkl_sys_nanosleep(&ts, NULL);
+		late = armTicksToNs(armGetSystemTick() - before);
+		late = late > 10000000ULL ? late - 10000000ULL : 0;
+		if (late > kernel_oversleep_worst_ns)
+			kernel_oversleep_worst_ns = late;
+	}
+}
+
+static void latency_probe(void *arg)
+{
+	for (;;) {
+		u64 before = armGetSystemTick(), late;
+
+		svcSleepThread(10000000ULL);
+		late = armTicksToNs(armGetSystemTick() - before) - 10000000ULL;
+		if (late > oversleep_worst_ns)
+			oversleep_worst_ns = late;
+		oversleep_sum_ns += late;
+		oversleeps++;
+		sample_hitch(host_now_ns());
+	}
+}
+
+static void latency_report(void)
+{
+	static u64 sum, count;
+
+	if (oversleeps != count) {
+		host_log("gx: scheduling: a thread of the guest's priority woke up to %lu ms late, %lu ms on average; through the kernel, up to %lu ms late\n",
+			 (unsigned long)(oversleep_worst_ns / 1000000),
+			 (unsigned long)((oversleep_sum_ns - sum) / (oversleeps - count) / 1000000),
+			 (unsigned long)(kernel_oversleep_worst_ns / 1000000));
+		kernel_oversleep_worst_ns = 0;
+		sum = oversleep_sum_ns;
+		count = oversleeps;
+		oversleep_worst_ns = 0;
+	}
+}
+
 static int count_threads(void)
 {
 	int count = 0;
@@ -911,13 +1072,34 @@ uint64_t host_thread_cpu_ns(uint64_t thread)
 	return armTicksToNs(ticks);
 }
 
+uint64_t host_thread_pc(uint64_t thread, uint64_t *lr)
+{
+	ThreadContext ctx;
+	Result rc = 1;
+
+	*lr = 0;
+	if (R_FAILED(svcSetThreadActivity((Handle)thread, ThreadActivity_Paused)))
+		return 0;
+	/* Paused once it is off its core, which may take a moment. */
+	for (int i = 0; i < 20 && R_FAILED(rc); i++) {
+		rc = svcGetThreadContext3(&ctx, (Handle)thread);
+		if (R_FAILED(rc))
+			svcSleepThread(1000000ULL);
+	}
+	svcSetThreadActivity((Handle)thread, ThreadActivity_Runnable);
+	if (R_FAILED(rc))
+		return 0;
+	*lr = ctx.lr;
+	return ctx.pc.x;
+}
+
 static void export_file(void);
 
 void host_exit(int code)
 {
 	export_file();
 	gmem_report();
-	host_log("\ngx: the program exited with code %d. Press + to quit.\n", code);
+	host_log("\ngx: the program exited with code %d. Close it from the HOME menu.\n", code);
 	sync_log();
 	finished = 1;
 	/* Other guest threads are left alone: Horizon cannot stop them, and
@@ -1015,8 +1197,32 @@ static void *gl_screen(void *dpy, void *config)
 	return window_surface == EGL_NO_SURFACE ? NULL : window_surface;
 }
 
+/* And the longest wait between two pictures since the last report, with
+ * when it ended (seconds into the run): a screen that freezes now and then
+ * shows here, and the time says what it coincides with. */
+static u64 gl_last_swap, gl_longest_gap_ns, gl_longest_gap_at;
+/* And how the swaps are spaced, for a video that should come every 33 ms
+ * (or 16, or 40): counts by interval, in steps of a refresh (16.7 ms): up to
+ * 1, 2, 3, 4 refreshes, and longer. An even video is all in one bin. */
+static unsigned gl_spacing[5];
+static u64 run_started;   /* when the watchdog began counting */
+
 static void gl_presented(void *dpy, void *screen)
 {
+	u64 now = armGetSystemTick(), gap;
+
+	if (gl_last_swap) {
+		gap = armTicksToNs(now - gl_last_swap);
+		if (gap > gl_longest_gap_ns) {
+			gl_longest_gap_ns = gap;
+			gl_longest_gap_at = now;
+		}
+		/* Half a refresh of slack: a swap meant for the second refresh
+		 * is counted there if it is within 8 ms of it. */
+		unsigned bin = (gap + 8333333ULL) / 16666667ULL;
+		gl_spacing[bin < 1 ? 0 : bin > 5 ? 4 : bin - 1]++;
+	}
+	gl_last_swap = now;
 	gl_swaps++;
 }
 
@@ -1184,6 +1390,13 @@ static s16 audio_ring[AUDIO_RING * 2];
 static u64 audio_written, audio_taken;  /* frames into the ring, and out of it */
 static volatile int audio_pending;      /* chunks the system has and has not played */
 static int audio_started;
+/* Gaps: the system had nothing left to play and the ring was empty, while a
+ * sound was on (a gap shorter than a second; a longer one is a pause).
+ * How many, and for how long in all, for audio_report(). */
+static u64 audio_gaps, audio_gap_ns, audio_starved_since;
+/* And how the player feeds the ring: writes since the last report, and the
+ * longest wait between two of them. */
+static u64 audio_writes, audio_last_write, audio_longest_wait_ns;
 
 static void audio_feed(void *arg)
 {
@@ -1206,9 +1419,20 @@ static void audio_feed(void *arg)
 		/* A whole chunk, or what there is when nothing else is left to
 		 * play (the end of a sound). */
 		if (!out || !(have >= AUDIO_CHUNK || (have && !audio_pending))) {
+			if (!have && !audio_pending && audio_taken && !audio_starved_since)
+				audio_starved_since = armGetSystemTick();
 			mutexUnlock(&audio_lock);
 			svcSleepThread(2000000ULL);
 			continue;
+		}
+		if (audio_starved_since) {
+			u64 ns = armTicksToNs(armGetSystemTick() - audio_starved_since);
+
+			if (ns < 1000000000ULL) {
+				audio_gaps++;
+				audio_gap_ns += ns;
+			}
+			audio_starved_since = 0;
 		}
 		if (have > AUDIO_CHUNK)
 			have = AUDIO_CHUNK;
@@ -1234,6 +1458,22 @@ static void audio_feed(void *arg)
 				break;
 			audio_pending -= count;
 		}
+	}
+}
+
+/* For the report every 10 s: the gaps since the last one, if any. */
+static void audio_report(void)
+{
+	static u64 gaps, gap_ns, writes;
+
+	if (audio_writes != writes) {
+		host_log("gx: audio: %lu writes in 10 s, the longest wait between two %lu ms; %lu gaps, %lu ms of silence\n",
+			 (unsigned long)(audio_writes - writes), (unsigned long)(audio_longest_wait_ns / 1000000),
+			 (unsigned long)(audio_gaps - gaps), (unsigned long)((audio_gap_ns - gap_ns) / 1000000));
+		writes = audio_writes;
+		gaps = audio_gaps;
+		gap_ns = audio_gap_ns;
+		audio_longest_wait_ns = 0;
 	}
 }
 
@@ -1273,6 +1513,14 @@ static long gx_audio_write(const s16 *frames, long count)
 	u64 room;
 
 	mutexLock(&audio_lock);
+	{
+		u64 now = armGetSystemTick(), wait;
+
+		if (audio_last_write && (wait = armTicksToNs(now - audio_last_write)) > audio_longest_wait_ns)
+			audio_longest_wait_ns = wait;
+		audio_last_write = now;
+		audio_writes++;
+	}
 	room = AUDIO_RING - (audio_written - audio_taken);
 	if ((u64)count > room)
 		count = room;
@@ -1431,8 +1679,26 @@ static void net_up(int id)
 
 extern char _start[];   /* the first instruction of the NRO (libnx's crt0) */
 
+/* Called by the exception entry (nx/exception.S) for an svc Horizon does not
+ * have: one gx left in code that checks itself (gmem.c). The thread goes on
+ * at its veneer, which comes back after the svc. pc is where the thread was
+ * to go on from: after the svc, or at it. Returns 0 for any other svc. */
+int gx_nx_svc(uint64_t *pc)
+{
+	uint64_t veneer = gmem_svc_veneer(*pc - 4);
+
+	if (!veneer)
+		veneer = gmem_svc_veneer(*pc);
+	if (!veneer)
+		return 0;
+	*pc = veneer;
+	return 1;
+}
+
 alignas(16) u8 __nx_exception_stack[0x8000];
 u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
+
+static void report_frames(u64 fp);
 
 static void report_address(const char *label, uint64_t addr)
 {
@@ -1470,12 +1736,19 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
 {
 	static int reported;
 
-	if (!__atomic_exchange_n(&reported, 1, __ATOMIC_SEQ_CST)) {
-		/* The thread may have died holding the lock; do without it then. */
-		if (!mutexTryLock(&print_lock))
-			mutexInit(&print_lock);
-		else
+	/* The first few: a thread that dies here is parked and the others go
+	 * on, and the next one to die says as much as the first. */
+	if (__atomic_fetch_add(&reported, 1, __ATOMIC_SEQ_CST) < 4) {
+		int locked = 0;
+
+		/* The thread may have died holding the lock; after a second,
+		 * do without it. */
+		for (int i = 0; i < 100 && !(locked = mutexTryLock(&print_lock)); i++)
+			svcSleepThread(10000000ULL);
+		if (locked)
 			mutexUnlock(&print_lock);
+		else
+			mutexInit(&print_lock);
 		host_log("\ngx: fault, exception %#x%s\n", ctx->error_desc,
 			 gmem_describe(ctx->pc.x, &(uint64_t){ 0 }) ? "" : " in the host");
 		/* For addresses in the host: gx.map has them from this base. */
@@ -1495,12 +1768,29 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
 				 gmem_page_state(ctx->far.x), info.type, info.perm,
 				 (unsigned long)info.addr, (unsigned long)info.size);
 		}
-		for (int i = 0; i < 9; i++)
+		{
+			/* The guest's memory around: what it asked of each page of
+			 * the unit of compiled code the fault is in (80 = used,
+			 * 40 = committed, 07 = read+write+exec, 00 = nothing). */
+			char states[2 * 64 + 1];
+			uint64_t unit = gmem_unit_states(ctx->far.x, states, sizeof(states));
+
+			if (unit)
+				host_log("  pages of the unit at %#lx: %s\n", (unsigned long)unit, states);
+		}
+		for (int i = 0; i < 29; i++)
 			host_log("  x%d  %#lx\n", i, (unsigned long)ctx->cpu_gprs[i].x);
-		host_log("Press + to quit.\n");
+		host_log("  x29 %#lx\n", (unsigned long)ctx->fp.x);
+		/* Which thread, and who called whom up to here. */
+		for (int i = 0; i < GX_MAX_THREADS; i++)
+			if (gx_tp_tab[i].guest_tp != ~0UL && gx_tp_tab[i].thread &&
+			    gx_tp_tab[i].thread->host_id == threadGetCurHandle())
+				host_log("  thread %#x (%s)\n", threadGetCurHandle(), gx_tp_tab[i].thread->name);
+		report_frames(ctx->fp.x);
+		host_log("Close it from the HOME menu.\n");
 		sync_log();
-		finished = 1;
 	}
+	faulted = 1;
 	for (;;)
 		svcSleepThread(1000000000ULL);
 }
@@ -1577,7 +1867,7 @@ static int image_request(struct lkl_disk disk, struct lkl_blk_req *req)
 static void unpack_profile(const char *path)
 {
 	static u8 buffer[1 << 20];
-	char packed[520];
+	char packed[520], part[520];
 	gzFile in;
 	FILE *out;
 	int n, ok = 1;
@@ -1587,7 +1877,10 @@ static void unpack_profile(const char *path)
 	in = gzopen(packed, "rb");
 	if (!in)
 		return;
-	out = fopen(path, "wb");
+	/* Under another name until it is whole: a run that ends half-way
+	 * (power, a crash) must not leave a profile that is short. */
+	snprintf(part, sizeof(part), "%s.part", path);
+	out = fopen(part, "wb");
 	host_log("gx: making %s, where the browser keeps what is to last (once, a moment)\n", path);
 	while (out && (n = gzread(in, buffer, sizeof(buffer))) > 0) {
 		if (fwrite(buffer, 1, n, out) != (size_t)n) {
@@ -1599,9 +1892,13 @@ static void unpack_profile(const char *path)
 	gzclose(in);
 	if (out && fclose(out))
 		ok = 0;
+	if (out && ok && total && rename(part, path))
+		ok = 0;
 	if (!out || !ok || !total) {
 		host_log("gx: could not make it (is the card full?)\n");
-		remove(path);
+		remove(part);
+	} else {
+		host_log("gx: made it, %ld MB\n", total >> 20);
 	}
 }
 
@@ -2014,7 +2311,7 @@ static void report_kernel_use(void);
 static void stop_here(void)
 {
 	report_kernel_use();
-	host_log("This thread stops here. Press + to quit.\n");
+	host_log("This thread stops here. Close it from the HOME menu.\n");
 	sync_log();
 	for (;;)
 		svcSleepThread(1000000000ULL);
@@ -2026,9 +2323,51 @@ void diagAbortWithResult(Result res)
 	 * is the one that would have shown it. */
 	if (res == MAKERESULT(Module_Libnx, LibnxError_BadGfxDequeueBuffer))
 		console_on = 0;
-	host_log("\ngx: the host aborted with result %#x (module %u, description %u), called from %p"
-		 " (gx is at %p)\n",
-		 res, R_MODULE(res), R_DESCRIPTION(res), __builtin_return_address(0), _start);
+	if (screen_owner == threadGetCurHandle()) {
+		/* Inside the console (a print, or the display's update): the
+		 * console is done for, the lock goes back. */
+		console_on = 0;
+		screen_owner = 0;
+		mutexUnlock(&screen_lock);
+	}
+	if (print_owner == threadGetCurHandle()) {
+		/* Inside a write of ours (the console failed under it): the lock
+		 * cannot be taken again, and kept it would stop every other
+		 * thread at its next line. The file gets the word, the lock
+		 * goes back, this thread alone stops. */
+		if (log_file) {
+			fprintf(log_file, "\ngx: the host aborted with result %#x (module %u, description %u)"
+				" inside a write to the console, called from %p (gx is at %p)\n",
+				res, R_MODULE(res), R_DESCRIPTION(res), __builtin_return_address(0), _start);
+			fflush(log_file);
+			fsync(fileno(log_file));
+		}
+		print_stage = 0;
+		print_owner = 0;
+		mutexUnlock(&print_lock);
+		stop_here();
+		__builtin_unreachable();
+	}
+	{
+		/* The thread may hold screen_lock (the display thread, in
+		 * consoleUpdate()) while a writer holds print_lock waiting for
+		 * screen_lock: no waiting for print_lock beyond a second, the
+		 * file gets the word either way. */
+		int locked = 0;
+
+		for (int i = 0; i < 100 && !(locked = mutexTryLock(&print_lock)); i++)
+			svcSleepThread(10000000ULL);
+		if (log_file) {
+			fprintf(log_file, "\ngx: the host aborted with result %#x (module %u, description %u), called from %p"
+				" (gx is at %p)%s\n",
+				res, R_MODULE(res), R_DESCRIPTION(res), __builtin_return_address(0), _start,
+				locked ? "" : " (the log was busy)");
+			fflush(log_file);
+			fsync(fileno(log_file));
+		}
+		if (locked)
+			mutexUnlock(&print_lock);
+	}
 	stop_here();
 	__builtin_unreachable();
 }
@@ -2092,11 +2431,38 @@ static int import_tree(const char *host, const char *guest)
 #define MAX_ARGS 32
 
 static char commands[MAX_COMMANDS][1024];
+static int always_menu;                /* programs.txt has a line "#menu" */
 static const char *root_image_name;   /* @<image>: an ext4 image next to the program as the root */
 static const char *profile_name;      /* =<image>: one that is the guest's /root, and written */
 static int browser;                   /* -b: the program is a Chromium to drive (cdp.c) */
 static int cpu_count;                 /* -c<n>: processors the guest is told about */
 static int command_count;
+
+/* The next word of a command line, cut at spaces unless within double
+ * quotes, which are dropped; NULL at the end. The text is cut in place. */
+static char *next_word(char **cursor)
+{
+	char *p = *cursor, *out, *start;
+
+	while (*p == ' ')
+		p++;
+	if (!*p)
+		return NULL;
+	start = out = p;
+	while (*p && *p != ' ') {
+		if (*p == '"') {
+			for (p++; *p && *p != '"'; p++)
+				*out++ = *p;
+			if (*p == '"')
+				p++;
+		} else {
+			*out++ = *p++;
+		}
+	}
+	*cursor = *p ? p + 1 : p;
+	*out = 0;
+	return start;
+}
 static char *guest_argv[MAX_ARGS + 1];
 static int guest_argc;
 
@@ -2107,7 +2473,9 @@ static void read_commands(void)
 
 	while (f && command_count < MAX_COMMANDS && fgets(line, sizeof(line), f)) {
 		line[strcspn(line, "\r\n")] = 0;
-		if (line[0] && line[0] != '#')
+		if (!strcmp(line, "#menu"))
+			always_menu = 1;
+		else if (line[0] && line[0] != '#')
 			strcpy(commands[command_count++], line);
 	}
 	if (f)
@@ -2117,7 +2485,8 @@ static void read_commands(void)
 		strcpy(commands[0], DEFAULT_COMMAND);
 }
 
-/* Returns the command chosen with the d-pad and A, or -1 if + was pressed. */
+/* Returns the command chosen with the d-pad and A, or -1 if the HOME menu
+ * asked to close. */
 static int menu(PadState *pad)
 {
 	int choice = 0, drawn = -1;
@@ -2144,8 +2513,6 @@ static int menu(PadState *pad)
 		consoleUpdate(NULL);
 		padUpdate(pad);
 		down = padGetButtonsDown(pad);
-		if (down & HidNpadButton_Plus)
-			return -1;
 		if (down & HidNpadButton_A)
 			return choice;
 		if (down & HidNpadButton_AnyDown)
@@ -2251,6 +2618,7 @@ static void run(void *arg)
 		host_log("gx: the kernel did not start (%d)\n", ret);
 		host_exit(1);
 	}
+	kernel_up = 1;
 	/* The kernel has no clock to read the date from and starts in 1970. */
 	lkl_syscall(__lkl__NR_clock_settime, params);
 	if (net_id >= 0)
@@ -2332,14 +2700,11 @@ static void run(void *arg)
 /* What the process costs the kernel: it keeps a record per run of pages that
  * are mapped alike, out of a store that every program on the console shares,
  * and things start failing (IPC first) when the store runs dry. */
-static void report_kernel_use(void)
+static void count_kernel_use(struct kernel_use *u)
 {
-	u64 addr = 0, end = 0, size = 0, blocks = 0, code = 0, shared = 0, heap = 0;
-	/* The guest's, by size (up to 16 KB, 256 KB, 2 MB, and above) and by
-	 * what may be done with them (nothing, read, write, run). */
-	unsigned long sizes[4] = { 0 }, perms[4] = { 0 };
-	int handles = 0;
+	u64 addr = 0, end = 0, size = 0;
 
+	memset(u, 0, sizeof(*u));
 	svcGetInfo(&addr, InfoType_AslrRegionAddress, CUR_PROCESS_HANDLE, 0);
 	svcGetInfo(&size, InfoType_AslrRegionSize, CUR_PROCESS_HANDLE, 0);
 	end = addr + size;
@@ -2352,51 +2717,38 @@ static void report_kernel_use(void)
 		addr = info.addr + info.size;
 		if (info.type == MemType_Unmapped || info.type == MemType_Reserved)
 			continue;
-		blocks++;
+		u->blocks++;
 		if (info.type == MemType_ModuleCodeStatic || info.type == MemType_ModuleCodeMutable) {
-			code++;
-			sizes[info.size <= 0x4000 ? 0 : info.size <= 0x40000 ? 1 : info.size <= 0x200000 ? 2 : 3]++;
-			perms[(info.perm & Perm_X) ? 3 : (info.perm & Perm_W) ? 2 : (info.perm & Perm_R) ? 1 : 0]++;
+			u->code++;
+			u->sizes[info.size <= 0x4000 ? 0 : info.size <= 0x40000 ? 1 : info.size <= 0x200000 ? 2 : 3]++;
+			u->perms[(info.perm & Perm_X) ? 3 : (info.perm & Perm_W) ? 2 : (info.perm & Perm_R) ? 1 : 0]++;
 		} else if (info.type == MemType_SharedMem)
-			shared++;
+			u->shared++;
 		else if (info.type == MemType_Heap)
-			heap++;
+			u->heap++;
 	}
-	for (int i = 0; i < MAX_SHARED_HANDLES; i++)
-		handles += shared_handles[i] != 0;
-	kernel_blocks = blocks;
-	host_log("gx: kernel memory blocks: %lu (%lu guest, %lu shared, %lu heap); "
-		 "%d shared objects; %lu MB of the pool free\n",
-		 (unsigned long)blocks, (unsigned long)code, (unsigned long)shared,
-		 (unsigned long)heap, handles, (unsigned long)(pool_free >> 8));
-	host_log("gx: guest blocks by size: %lu up to 16 KB, %lu to 256 KB, %lu to 2 MB, %lu larger; "
-		 "by use: %lu nothing, %lu read, %lu write, %lu run\n",
-		 sizes[0], sizes[1], sizes[2], sizes[3], perms[0], perms[1], perms[2], perms[3]);
+	kernel_blocks = u->blocks;
 }
 
-/* Where one thread is: paused for the time it takes to read its registers. */
-static void report_where(Handle handle, const char *what)
+static void report_kernel_use(void)
 {
-	ThreadContext ctx;
-	const char *name = "";
-	u64 fp;
-	Result rc;
+	struct kernel_use u;
+	int handles = 0;
 
-	if (R_FAILED(svcSetThreadActivity(handle, ThreadActivity_Paused)))
-		return;
-	rc = svcGetThreadContext3(&ctx, handle);
-	svcSetThreadActivity(handle, ThreadActivity_Runnable);
-	if (R_FAILED(rc))
-		return;
-	for (int i = 0; i < GX_MAX_THREADS; i++)
-		if (gx_tp_tab[i].guest_tp != ~0UL && gx_tp_tab[i].thread &&
-		    gx_tp_tab[i].thread->host_id == handle)
-			name = gx_tp_tab[i].thread->name;
-	host_log(" thread %#x (%s%s%s)\n", handle, what, name[0] ? " " : "", name);
-	report_address("pc", ctx.pc.x);
-	report_address("lr", ctx.lr);
-	/* Who called whom, as far as the frames of the stack tell. */
-	fp = ctx.fp;
+	count_kernel_use(&u);
+	for (int i = 0; i < MAX_SHARED_HANDLES; i++)
+		handles += shared_handles[i] != 0;
+	host_log("gx: kernel memory blocks: %lu (%lu guest, %lu shared, %lu heap); "
+		 "%d shared objects; %lu MB of the pool free\n",
+		 u.blocks, u.code, u.shared, u.heap, handles, (unsigned long)(pages_of_pool.free >> 8));
+	host_log("gx: guest blocks by size: %lu up to 16 KB, %lu to 256 KB, %lu to 2 MB, %lu larger; "
+		 "by use: %lu nothing, %lu read, %lu write, %lu run\n",
+		 u.sizes[0], u.sizes[1], u.sizes[2], u.sizes[3], u.perms[0], u.perms[1], u.perms[2], u.perms[3]);
+}
+
+/* Who called whom, as far as the frames of the stack tell from fp. */
+static void report_frames(u64 fp)
+{
 	for (int depth = 0; depth < 10; depth++) {
 		MemoryInfo info;
 		u32 page_info;
@@ -2414,6 +2766,29 @@ static void report_where(Handle handle, const char *what)
 			break;
 		fp = next;
 	}
+}
+
+/* Where one thread is: paused for the time it takes to read its registers. */
+static void report_where(Handle handle, const char *what)
+{
+	ThreadContext ctx;
+	const char *name = "";
+	Result rc;
+
+	if (R_FAILED(svcSetThreadActivity(handle, ThreadActivity_Paused)))
+		return;
+	rc = svcGetThreadContext3(&ctx, handle);
+	svcSetThreadActivity(handle, ThreadActivity_Runnable);
+	if (R_FAILED(rc))
+		return;
+	for (int i = 0; i < GX_MAX_THREADS; i++)
+		if (gx_tp_tab[i].guest_tp != ~0UL && gx_tp_tab[i].thread &&
+		    gx_tp_tab[i].thread->host_id == handle)
+			name = gx_tp_tab[i].thread->name;
+	host_log(" thread %#x (%s%s%s)\n", handle, what, name[0] ? " " : "", name);
+	report_address("pc", ctx.pc.x);
+	report_address("lr", ctx.lr);
+	report_frames(ctx.fp);
 }
 
 /* Everything has stopped: where every thread is, for gx.map to give names to
@@ -2438,7 +2813,10 @@ static volatile int kernel_asked, leaving, left;
 static void kernel_probe(void *arg)
 {
 	for (;;) {
-		if (kernel_asked) {
+		/* Not before the kernel runs: its locks are not there yet, and
+		 * asking took this thread down while the profile was still
+		 * being unpacked. */
+		if (kernel_asked && kernel_up) {
 			gx_report_kernel_memory();
 			kernel_asked = 0;
 		}
@@ -2465,6 +2843,7 @@ static void watchdog(void *arg)
 	unsigned swaps = 0;
 	int told = 0;
 
+	run_started = armGetSystemTick();
 	for (int seconds = 10;; seconds += 10) {
 		int locked = 0;
 
@@ -2485,18 +2864,38 @@ static void watchdog(void *arg)
 			if (!told++)
 				report_stuck();
 		}
+		u64 report_started = armGetSystemTick();
+
 		host_log("gx: after %d s\n", seconds);
 		bury_threads();
 		video_report();
+		audio_report();
+		latency_report();
+		hitch_report();
+		gx_report_calls();
+		wl_report();
 		gmem_report();
 		if (gl_swaps != swaps) {
-			host_log("gx: gl: %u pictures in 10 s\n", gl_swaps - swaps);
+			host_log("gx: gl: %u pictures in 10 s, the longest wait between two %lu ms, ending at %lu.%lu s\n",
+				 gl_swaps - swaps, (unsigned long)(gl_longest_gap_ns / 1000000),
+				 (unsigned long)(armTicksToNs(gl_longest_gap_at - run_started) / 1000000000),
+				 (unsigned long)(armTicksToNs(gl_longest_gap_at - run_started) / 100000000 % 10));
+			host_log("gx: gl: spaced 1 refresh: %u, 2: %u, 3: %u, 4: %u, more: %u\n",
+				 gl_spacing[0], gl_spacing[1], gl_spacing[2], gl_spacing[3], gl_spacing[4]);
+			memset(gl_spacing, 0, sizeof(gl_spacing));
 			swaps = gl_swaps;
+			gl_longest_gap_ns = 0;
 		}
-		report_kernel_use();
-		host_log("gx: host threads: %d\n", count_threads() + 1);   /* and this one */
-		gx_report_threads();
-		if (kernel_asked) {
+		/* The long part, every 30 s: the lines take time on the card,
+		 * lock in hand. */
+		if (seconds % 30 == 0) {
+			report_kernel_use();
+			host_log("gx: host threads: %d\n", count_threads() + 1);   /* and this one */
+			gx_report_threads();
+		}
+		if (!kernel_up) {
+			host_log("gx: the kernel has not started yet\n");
+		} else if (kernel_asked) {
 			host_log("gx: the kernel has not answered for 10 s\n");
 			if (!told++)
 				report_stuck();
@@ -2504,7 +2903,20 @@ static void watchdog(void *arg)
 			kernel_asked = 1;
 		}
 		sync_log();
+		host_log("gx: this report took %lu ms\n",
+			 (unsigned long)(armTicksToNs(armGetSystemTick() - report_started) / 1000000));
 	}
+}
+
+/* The screen's refreshes, as far as the host can tell: the browser's swaps
+ * of its window, each of which completes at a refresh (the window's swap
+ * interval is 1), with when the last one did (gl_presented()). The display's
+ * own vsync event is not to be had: libnx keeps the display it opened to
+ * itself, and a second opening is refused (0x1272). */
+uint64_t host_vblank(uint64_t *when)
+{
+	*when = gl_last_swap ? armTicksToNs(gl_last_swap) : 0;
+	return gl_swaps;
 }
 
 /* The only thread that draws: consoleUpdate() is not thread-safe, and the
@@ -2513,8 +2925,10 @@ static void display(void *arg)
 {
 	for (;;) {
 		mutexLock(&screen_lock);
+		screen_owner = threadGetCurHandle();
 		if (console_on)
 			consoleUpdate(NULL);
+		screen_owner = 0;
 		mutexUnlock(&screen_lock);
 		svcSleepThread(16666666ULL);
 	}
@@ -2536,12 +2950,9 @@ static int enough_addresses(PadState *pad)
 	       "(%lu GB of addresses, 512 GB are needed).\n\n"
 	       "Install Chromium NX as a forwarder with Sphaira, choosing a\n"
 	       "39-bit address space for it, then start it from the HOME menu.\n\n"
-	       "+: quit\n", (unsigned long)(size >> 30));
+	       "Close it from the HOME menu.\n", (unsigned long)(size >> 30));
 	while (appletMainLoop()) {
 		consoleUpdate(NULL);
-		padUpdate(pad);
-		if (padGetButtonsDown(pad) & HidNpadButton_Plus)
-			break;
 		svcSleepThread(16666666ULL);
 	}
 	return 0;
@@ -2562,7 +2973,11 @@ int main(int argc, char **argv)
 	}
 	mkdir(GX_DIR, 0777);
 	read_commands();
-	choice = command_count ? menu(&pad) : 0;
+	/* The first command runs straight away; the others are a menu, shown
+	 * when L or R is held as the program starts, or always with "#menu". */
+	padUpdate(&pad);
+	choice = command_count > 1 && (always_menu ||
+		 padGetButtons(&pad) & (HidNpadButton_L | HidNpadButton_R)) ? menu(&pad) : 0;
 	if (choice < 0) {
 		consoleExit(NULL);
 		svcExitProcess();   /* see __libnx_initheap() */
@@ -2573,8 +2988,11 @@ int main(int argc, char **argv)
 	if (commands[choice][0] == '[' && strchr(commands[choice], ']'))
 		memmove(commands[choice], strchr(commands[choice], ']') + 1,
 			strlen(strchr(commands[choice], ']')));
-	for (char *word = strtok(commands[choice], " "); word && guest_argc < MAX_ARGS;
-	     word = strtok(NULL, " ")) {
+	/* Words are cut at spaces; a word in double quotes may have spaces in
+	 * it (a user agent, say), and loses the quotes. */
+	char *cursor = commands[choice];
+
+	for (char *word; (word = next_word(&cursor)) && guest_argc < MAX_ARGS;) {
 		/* Before the program: -t, -b, @<root image>, ><guest file to copy out>. */
 		if (!guest_argc && !strcmp(word, "-t"))
 			gx_trace = 1;
@@ -2619,6 +3037,22 @@ int main(int argc, char **argv)
 		free_cores(watchdog_thread.handle);
 		threadStart(&watchdog_thread);
 	}
+	{
+		static Thread latency_thread;
+
+		static Thread kernel_latency_thread;
+
+		if (R_SUCCEEDED(threadCreate(&latency_thread, latency_probe, NULL, NULL, 0x4000, GUEST_PRIO, -2))) {
+			free_cores(latency_thread.handle);
+			know_thread(latency_thread.handle, "latency");
+			threadStart(&latency_thread);
+		}
+		if (R_SUCCEEDED(threadCreate(&kernel_latency_thread, kernel_latency_probe, NULL, NULL, 0x8000, GUEST_PRIO, -2))) {
+			free_cores(kernel_latency_thread.handle);
+			know_thread(kernel_latency_thread.handle, "kernel latency");
+			threadStart(&kernel_latency_thread);
+		}
+	}
 	if (R_SUCCEEDED(threadCreate(&probe_thread, kernel_probe, NULL, NULL, 0x10000, GUEST_PRIO, -2))) {
 		free_cores(probe_thread.handle);
 		know_thread(probe_thread.handle, "probe");
@@ -2627,31 +3061,67 @@ int main(int argc, char **argv)
 	if (start_thread(run, NULL, MAIN_STACK))
 		printf("gx: cannot start\n");
 
-	while (appletMainLoop()) {
-		padUpdate(&pad);
-		if (padGetButtonsDown(&pad) & HidNpadButton_Plus)
-			break;
+	/* Closed from the HOME menu (appletMainLoop() says so) or with +: the
+	 * system is asked to wait for the browser to write its things down
+	 * (appletLockExit(): some 15 s at most) rather than end the process
+	 * at once. */
+	appletLockExit();
+	/* Only the HOME menu ends this (appletMainLoop() says so): no button of
+	 * ours, as with any application. */
+	while (appletMainLoop())
 		svcSleepThread(16666666ULL);
-	}
+	host_log("gx: the HOME menu asks to close\n");
+	sync_log();
 	/* Kernel and guest threads cannot be stopped one by one; ending the
 	 * process is the only clean way out (back to the HOME menu). */
 	/* A browser first: asked to close, it writes what it was keeping in
 	 * memory (cookies among it) and ends by itself. */
+	/* The system's patience is some 15 s in all (appletLockExit()): the
+	 * browser gets 8 s to close by itself, the profile 4 s to unmount. */
 	if (wayland) {
 		wl_close();
-		for (int i = 0; i < 1000 && !finished && !wl_closed(); i++)
+		for (int i = 0; i < 800 && !finished && !faulted && !wl_closed(); i++)
 			svcSleepThread(10000000ULL);
-		svcSleepThread(300000000ULL);
+		host_log("gx: the browser %s\n", wl_closed() ? "closed by itself" : "did not close in 8 s");
+		sync_log();
+		svcSleepThread(200000000ULL);
 	}
 	leaving = 1;
-	for (int i = 0; i < 500 && profile_mounted && !left; i++)
-		svcSleepThread(10000000ULL);   /* five seconds at most: the kernel may be stuck */
+	for (int i = 0; i < 400 && profile_mounted && !left; i++)
+		svcSleepThread(10000000ULL);   /* four seconds at most: the kernel may be stuck */
+	host_log("gx: the profile %s\n", left ? "is unmounted" : profile_mounted ? "did not unmount in 4 s" : "was not mounted");
+	sync_log();
+	/* What is in the files' buffers goes to the card; the files are not
+	 * closed: other threads (the kernel's, the disk's) may still be in
+	 * them, and a closed file under a thread is a crash with no report.
+	 * Ending the process closes them. */
 	for (int i = 0; i < 100 && !mutexTryLock(&print_lock); i++)
 		svcSleepThread(10000000ULL);   /* not for ever: its holder may be stuck */
-	if (log_file)
-		fclose(log_file);
-	if (profile_image.file && mutexTryLock(&profile_image.lock))
-		fclose(profile_image.file);
+	if (log_file) {
+		fflush(log_file);
+		fsync(fileno(log_file));
+	}
+	if (profile_image.file && mutexTryLock(&profile_image.lock)) {
+		fflush(profile_image.file);
+		fsync(fileno(profile_image.file));
+	}
+	/* The way an application ends, not a crash: the system is told the
+	 * exit may go on, the services are closed as libnx closes them when
+	 * main() returns (appletExit() among them: without it the system
+	 * reports "closed because an error occurred"), and then the process
+	 * ends. Not through the Homebrew Loader: the threads cannot be stopped,
+	 * and would run on in whatever it loaded next. */
+	/* Every other thread paused first: none is then inside a service as
+	 * the services are closed. */
+	for (int i = 0; i < known_count && i < MAX_KNOWN; i++)
+		if (known[i].handle != threadGetCurHandle())
+			svcSetThreadActivity(known[i].handle, ThreadActivity_Paused);
+	for (int i = 0; i < GX_MAX_THREADS; i++)
+		if (gx_tp_tab[i].guest_tp != ~0UL && gx_tp_tab[i].thread && gx_tp_tab[i].thread->host_id &&
+		    gx_tp_tab[i].thread->host_id != threadGetCurHandle())
+			svcSetThreadActivity((Handle)gx_tp_tab[i].thread->host_id, ThreadActivity_Paused);
+	appletUnlockExit();
+	__appExit();
 	svcExitProcess();
 	return 0;
 }

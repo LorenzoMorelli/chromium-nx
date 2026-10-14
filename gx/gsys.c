@@ -6,9 +6,11 @@
  * (files, pipes, sockets, time) goes to the kernel through lkl_syscall().
  */
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <lkl.h>
 #include "gx.h"
+
 
 #define CLONE_VM 0x100
 #define CLONE_THREAD 0x10000
@@ -374,6 +376,61 @@ static void hostcall_missing(void)
 	host_exit(127);
 }
 
+/* /proc/self/maps, /proc/<pid>/maps or /proc/self/task/<tid>/maps: all the
+ * same here, there being one process. */
+static int is_maps_path(const char *path)
+{
+	const char *p = path;
+
+	if (strncmp(p, "/proc/", 6))
+		return 0;
+	p += 6;
+	if (!strncmp(p, "self", 4))
+		p += 4;
+	else if (*p >= '0' && *p <= '9')
+		while (*p >= '0' && *p <= '9')
+			p++;
+	else
+		return 0;
+	if (!strncmp(p, "/task/", 6)) {
+		p += 6;
+		if (*p < '0' || *p > '9')
+			return 0;
+		while (*p >= '0' && *p <= '9')
+			p++;
+	}
+	return !strcmp(p, "/maps");
+}
+
+/* An unlinked file of the memory filesystem with the guest's memory map in it
+ * (gmem_maps_text()), open for reading from the start. -1 if it cannot be. */
+static long open_maps(void)
+{
+	static int serial;
+	char name[48], *text = NULL;
+	long fd, len, done = 0;
+
+	snprintf(name, sizeof(name), "/tmp/.gx-maps.%d", __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED));
+	fd = lkl_sys_open(name, LKL_O_RDWR | LKL_O_CREAT | LKL_O_EXCL | LKL_O_CLOEXEC, 0600);
+	if (fd < 0)
+		return -1;
+	lkl_sys_unlink(name);
+	len = gmem_maps_text(&text);
+	while (len > 0 && done < len) {
+		long n = lkl_sys_write(fd, text + done, len - done);
+
+		if (n <= 0)
+			break;
+		done += n;
+	}
+	free(text);
+	if (len < 0 || done < len || lkl_sys_lseek(fd, 0, 0) != 0) {
+		lkl_sys_close(fd);
+		return -1;
+	}
+	return fd;
+}
+
 static long dispatch(struct gx_frame *f, struct gx_thread *self)
 {
 	long nr = f->x[8];
@@ -600,10 +657,30 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 	case 57:                           /* close */
 		if (fd >= 0 && fd <= 2)
 			return 0;
+		gmem_fd_closed(fd);
 		break;
-	case 56:                           /* openat */
+	case 56: {                         /* openat */
+		const char *path = (const char *)params[1];
+		long opened;
+
+		/* /proc/self/maps: the kernel knows nothing of the guest's
+		 * memory, so gx writes what it would say (gmem.c) into an
+		 * unlinked file of the memory filesystem and gives that. */
+		if (path && is_maps_path(path) && (opened = open_maps()) >= 0)
+			return opened;
 		params[2] = translate_open_flags(params[2]);
-		break;
+		opened = lkl_syscall(nr, params);
+		if (opened >= 0 && path) {
+			gmem_fd_path(opened, path);
+			/* Widevine checks its own code and has to find it as it
+			 * was: its svcs are left alone (gmem.c), and on the console
+			 * the exception handler takes them to their veneers
+			 * (nx/exception.S). */
+			if (strstr(path, "libwidevinecdm.so") || strstr(path, "libgx-unpatched.so"))
+				gmem_leave_unpatched(opened);
+		}
+		return opened;
+	}
 	}
 	return lkl_syscall(nr, params);
 }
@@ -627,8 +704,21 @@ static void report_thread(struct gx_thread *t, uint64_t elapsed)
 	host_log("  [%d] %-15s %3lu%% of a processor, %6lu syscalls, now in ", t->tid,
 		 t->name[0] ? t->name : "-", elapsed ? (unsigned long)(used * 100 / elapsed) : 0,
 		 (unsigned long)calls);
-	if (nr < 0)
-		host_log("its own code\n");
+	if (nr < 0) {
+		uint64_t pc = 0, lr = 0, base = 0;
+
+		/* A thread that spends its time there: where. */
+		if (t->host_id && elapsed && used * 2 > elapsed)
+			pc = host_thread_pc(t->host_id, &lr);
+		if (!pc)
+			host_log("its own code\n");
+		else if (gmem_describe(pc, &base) == 2)
+			host_log("its own code at %#lx (image at %#lx, offset %#lx), lr %#lx\n",
+				 (unsigned long)pc, (unsigned long)base, (unsigned long)(pc - base),
+				 (unsigned long)lr);
+		else
+			host_log("its own code at %#lx, lr %#lx\n", (unsigned long)pc, (unsigned long)lr);
+	}
 	else
 		host_log("syscall %ld(%#lx, %#lx, %#lx)\n", nr, (unsigned long)t->args[0],
 			 (unsigned long)t->args[1], (unsigned long)t->args[2]);
@@ -720,6 +810,72 @@ void gx_report_kernel_memory(void)
 		if (slash)
 			host_log("gx: kernel tasks: %ld\n", strtol(slash + 1, NULL, 10));
 	}
+	/* GX_KERNEL_THREADS: which of them are its own (no command line). */
+	if (getenv("GX_KERNEL_THREADS")) {
+		int err;
+		struct lkl_dir *dir = lkl_opendir("/proc", &err);
+		struct lkl_linux_dirent64 *e;
+		char names[1024] = "";
+		int count = 0;
+
+		while (dir && (e = lkl_readdir(dir))) {
+			char path[64], comm[32];
+
+			if (e->d_name[0] < '0' || e->d_name[0] > '9')
+				continue;
+			snprintf(path, sizeof(path), "/proc/%s/cmdline", e->d_name);
+			fd = lkl_sys_open(path, LKL_O_RDONLY, 0);
+			n = fd < 0 ? -1 : lkl_sys_read(fd, text, 1);
+			if (fd >= 0)
+				lkl_sys_close(fd);
+			if (n != 0)
+				continue;
+			snprintf(path, sizeof(path), "/proc/%s/comm", e->d_name);
+			fd = lkl_sys_open(path, LKL_O_RDONLY, 0);
+			n = fd < 0 ? -1 : lkl_sys_read(fd, comm, sizeof(comm) - 1);
+			if (fd >= 0)
+				lkl_sys_close(fd);
+			if (n <= 0)
+				continue;
+			comm[n - 1] = 0;
+			count++;
+			if (strlen(names) + strlen(comm) + 3 < sizeof(names)) {
+				strcat(names, " ");
+				strcat(names, comm);
+			}
+		}
+		if (dir)
+			lkl_closedir(dir);
+		host_log("gx: the kernel's own threads (%d):%s\n", count, names);
+	}
+}
+
+#define LONGEST_CALLS 512
+static uint64_t longest_call_ns[LONGEST_CALLS];
+
+/* The five kinds of call that held the kernel longest since the last report. */
+void gx_report_calls(void)
+{
+	char text[200] = "";
+	size_t used = 0;
+
+	for (int n = 0; n < 5; n++) {
+		long best = -1;
+
+		for (long nr = 0; nr < LONGEST_CALLS; nr++)
+			if (longest_call_ns[nr] > 2000000ULL && (best < 0 || longest_call_ns[nr] > longest_call_ns[best]))
+				best = nr;
+		if (best < 0)
+			break;
+		used += snprintf(text + used, sizeof(text) - used, " sys%ld %lu ms", best,
+				 (unsigned long)(longest_call_ns[best] / 1000000));
+		longest_call_ns[best] = 0;
+		if (used >= sizeof(text) - 1)
+			break;
+	}
+	memset(longest_call_ns, 0, sizeof(longest_call_ns));
+	if (text[0])
+		host_log("gx: kernel: the longest calls:%s\n", text);
 }
 
 void gx_report_threads(void)
@@ -736,6 +892,9 @@ void gx_report_threads(void)
 			report_thread(&threads[i], elapsed);
 }
 
+static uint8_t said_enosys[512];
+static int unpatched_logged;
+
 long gx_do_syscall(struct gx_frame *f)
 {
 	struct gx_thread *self = (struct gx_thread *)f->ctx;
@@ -750,10 +909,55 @@ long gx_do_syscall(struct gx_frame *f)
 	if (f->x[8] == 167 && f->x[0] == 15 /* prctl(PR_SET_NAME) */ && f->x[1]) {
 		strncpy(self->name, (const char *)f->x[1], sizeof(self->name) - 1);
 		self->name[sizeof(self->name) - 1] = 0;
+		host_thread_named(self->host_id, self->name);
 	}
+	if (f->x[8] == 119 && (f->x[0] == 0 || f->x[0] == self->tid))   /* sched_setscheduler, itself */
+		host_thread_scheduling(self->host_id, (int)f->x[1]);
 	__atomic_add_fetch(&syscall_count, 1, __ATOMIC_RELAXED);
-	ret = dispatch(f, self);
+	{
+		/* How long the longest call of each kind took, for the report:
+		 * what holds the kernel (its one processor) holds everyone.
+		 * Calls that wait by nature (futex, poll, sleeps, receives,
+		 * reads of pipes and sockets) are not counted. */
+		uint64_t started = host_now_ns(), took;
+		long nr = f->x[8];
+
+		ret = dispatch(f, self);
+		took = host_now_ns() - started;
+		if (nr >= 0 && nr < LONGEST_CALLS && nr != 22 && nr != 73 && nr != 98 && nr != 101 &&
+		    nr != 115 && nr != 63 && nr != 207 && nr != 212 && nr != 260 && nr != 203 &&
+		    took > longest_call_ns[nr])
+			longest_call_ns[nr] = took;
+	}
 	self->nr = -1;
+
+	/* The first syscalls from code whose svcs were left as they are
+	 * (Widevine, gmem.c): on the console each comes through an exception,
+	 * and this is the only account of whether the registers survive it.
+	 * The path of an openat is in the clear, to tell what the code probes. */
+	if (unpatched_logged < 12) {
+		uint64_t site = gmem_unpatched_site(f->exit), base = 0;
+
+		if (site && __atomic_fetch_add(&unpatched_logged, 1, __ATOMIC_RELAXED) < 12) {
+			if (gmem_describe(site, &base) == 2)
+				site -= base;
+			if (f->x[8] == 56 || f->x[8] == 48 || f->x[8] == 78)
+				host_log("gx: unpatched svc at offset %#lx: sys %ld(%ld, \"%s\", %#lx) = %ld\n",
+					 (unsigned long)site, (long)f->x[8], (long)f->x[0],
+					 f->x[1] ? (const char *)f->x[1] : "", (unsigned long)f->x[2], ret);
+			else
+				host_log("gx: unpatched svc at offset %#lx: sys %ld(%#lx, %#lx, %#lx, %#lx) = %#lx\n",
+					 (unsigned long)site, (long)f->x[8], (unsigned long)f->x[0],
+					 (unsigned long)f->x[1], (unsigned long)f->x[2],
+					 (unsigned long)f->x[3], (unsigned long)ret);
+		}
+	}
+
+	/* What no one here does: worth a line, as the program may not say. */
+	if (ret == -GX_ENOSYS && f->x[8] != 293 && f->x[8] != 435 && f->x[8] < 512 &&
+	    !__atomic_exchange_n(&said_enosys[f->x[8]], 1, __ATOMIC_RELAXED))
+		host_log("gx: syscall %ld(%#lx, %#lx, %#lx) is not done here\n", (long)f->x[8],
+			 (unsigned long)f->x[0], (unsigned long)f->x[1], (unsigned long)f->x[2]);
 
 	if (gx_trace) {
 		if (f->x[8] == 56 || f->x[8] == 48 || f->x[8] == 78)

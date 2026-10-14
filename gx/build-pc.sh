@@ -17,7 +17,7 @@ CC=aarch64-linux-gnu-gcc
 CROSS_LIB=/usr/aarch64-linux-gnu/lib
 QEMU=qemu-aarch64-static
 SYSROOT=$OUT/sysroot
-TESTS="hello threads dl timers"
+TESTS="hello threads dl timers rawsvc"
 NET_TESTS="net curl-http curl-https"
 ARM64_LD=/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
 
@@ -28,7 +28,7 @@ echo "== gx"
 # finds the loader and the libraries in the arm64 packages of the image.
 $CC -O2 -g -Wall -Wextra -Wno-unused-parameter -DGX_ARENA_SIZE='(256UL << 30)' \
 	-I"$LKL/include" -I"$SRC" \
-	"$SRC"/tramp.S "$SRC"/gmem.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/host_posix.c \
+	"$SRC"/tramp.S "$SRC"/gmem.c "$SRC"/gpool.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/host_posix.c \
 	"$LKL/liblkl.a" -lavcodec -lavutil -lpthread -lrt -ldl \
 	-o "$OUT/gx" || exit 1
 
@@ -39,6 +39,10 @@ done
 for t in $TESTS net; do
 	$CC -O2 -g -Wall -pthread "$SRC/tests/$t.c" -ldl -o "$SYSROOT/bin/$t" || exit 1
 done
+# The raw svc of the rawsvc test, in a library whose svcs gx leaves as they
+# are (gsys.c goes by the name).
+$CC -g -shared -fPIC -Wl,-soname,libgx-unpatched.so "$SRC/tests/unpatched.S" \
+	-o "$SYSROOT/lib/libgx-unpatched.so" || exit 1
 
 # libgxvideo for the guest, loaded ahead of a browser: its H.264 decoder
 # becomes the host's (guest/video.c, video.c).

@@ -72,10 +72,18 @@ int snd_pcm_set_params(struct pcm *pcm, int format, int access, unsigned channel
 		return -EINVAL;
 	pcm->configured = 1;
 	pcm->rate = rate;
+	/* The player asks for a small buffer (Chromium: some 40 ms) and keeps
+	 * it full, a packet at a time, from a thread that is woken by a timer.
+	 * Here that thread is one guest thread among many, scheduled a slice
+	 * at a time, and is late by 100 ms and more when the browser is busy:
+	 * more than the buffer, and the sound stops. So the buffer is a
+	 * quarter of a second whatever is asked: the player fills it ahead and
+	 * accounts for it (snd_pcm_delay), and a late thread goes unheard. The
+	 * host's ring holds a third of a second. */
 	pcm->buffer = (long)((uint64_t)latency_us * rate / 1000000);
-	if (pcm->buffer < 1024)
-		pcm->buffer = 1024;
-	pcm->period = pcm->buffer / 4;
+	if (pcm->buffer < rate / 4)
+		pcm->buffer = rate / 4;
+	pcm->period = pcm->buffer / 16;
 	return 0;
 }
 
