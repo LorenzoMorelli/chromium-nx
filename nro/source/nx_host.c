@@ -359,12 +359,12 @@ void nx_report_holds(void)
 	hold_kernel_total = hold_kernel_longest = 0;
 }
 
-void lkl_cpu_hook_taken(void)
+static void lkl_cpu_hook_taken(void)
 {
 	boost(threadGetCurHandle());
 }
 
-void lkl_cpu_hook_got(void)
+static void lkl_cpu_hook_got(void)
 {
 	Handle handle = threadGetCurHandle();
 	int i;
@@ -376,13 +376,13 @@ void lkl_cpu_hook_got(void)
 	mutexUnlock(&boost_lock);
 }
 
-void lkl_cpu_hook_released(void)
+static void lkl_cpu_hook_released(void)
 {
 	hold_ends(threadGetCurHandle());
 	unboost(threadGetCurHandle());
 }
 
-void lkl_cpu_hook_handed(lkl_thread_t to)
+static void lkl_cpu_hook_handed(lkl_thread_t to)
 {
 	hold_ends(threadGetCurHandle());
 	unboost(threadGetCurHandle());
@@ -673,6 +673,13 @@ static void *nx_memmove(void *dest, const void *src, unsigned long count)
 
 struct lkl_host_operations lkl_host_ops = {
 	.virtio_devices = NULL,
+	/* gx: the kernel's one processor, who holds it (lkl-cpu-priority.patch).
+	 * Pointers, not symbols: the kernel's objects are linked with their
+	 * symbols made local, and a weak one of theirs would stay theirs. */
+	.cpu_asked = lkl_cpu_hook_taken,
+	.cpu_got = lkl_cpu_hook_got,
+	.cpu_released = lkl_cpu_hook_released,
+	.cpu_handed = lkl_cpu_hook_handed,
 
 	.print = nx_print,
 	.panic = nx_panic,

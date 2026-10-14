@@ -1,55 +1,59 @@
+diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
+index c6fb872e3..2b456575e 100644
+--- a/arch/lkl/include/uapi/asm/host_ops.h
++++ b/arch/lkl/include/uapi/asm/host_ops.h
+@@ -154,6 +154,14 @@ struct lkl_host_operations {
+ 	int (*thread_equal)(lkl_thread_t a, lkl_thread_t b);
+ 	void *(*thread_stack)(unsigned long *size);
+ 
++	/* gx: told when a thread asks for the CPU, gets it, lets it go, or
++	 * hands it to another (arch/lkl/kernel/cpu.c); any may be NULL. The
++	 * host raises the holder's priority and keeps account of the holding. */
++	void (*cpu_asked)(void);
++	void (*cpu_got)(void);
++	void (*cpu_released)(void);
++	void (*cpu_handed)(lkl_thread_t to);
++
+ 	struct lkl_tls_key *(*tls_alloc)(void (*destructor)(void *));
+ 	void (*tls_free)(struct lkl_tls_key *key);
+ 	int (*tls_set)(struct lkl_tls_key *key, void *data);
 diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
-index 4afab4817..8e5ffd46f 100644
+index 4afab4817..932f533c8 100644
 --- a/arch/lkl/kernel/cpu.c
 +++ b/arch/lkl/kernel/cpu.c
-@@ -53,6 +53,17 @@ struct lkl_cpu {
- 	struct lkl_sem *shutdown_sem;
- } cpu;
- 
-+/*
-+ * gx: what the host does when a thread takes the CPU, gives it up, or hands
-+ * it to another (nx_host.c raises the holder's priority: the kernel is one
-+ * processor, and a holder waiting its turn on the host's scheduler holds
-+ * everyone). Nothing, where the host does not care.
-+ */
-+void __attribute__((weak)) lkl_cpu_hook_taken(void) {}
-+void __attribute__((weak)) lkl_cpu_hook_got(void) {}
-+void __attribute__((weak)) lkl_cpu_hook_released(void) {}
-+void __attribute__((weak)) lkl_cpu_hook_handed(lkl_thread_t to) {}
-+
- static int __cpu_try_get_lock(int n)
- {
- 	lkl_thread_t self;
-@@ -72,6 +83,8 @@ static int __cpu_try_get_lock(int n)
+@@ -72,6 +72,8 @@ static int __cpu_try_get_lock(int n)
  
  	cpu.owner = self;
  	cpu.count++;
-+	if (cpu.count == 1)
-+		lkl_cpu_hook_got();
++	if (cpu.count == 1 && lkl_ops->cpu_got)
++		lkl_ops->cpu_got();
  
  	return 1;
  }
-@@ -89,6 +102,7 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
+@@ -89,6 +91,8 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
  	if (cpu.count > 1)
  		lkl_bug("bad count while changing owner\n");
  	cpu.owner = owner;
-+	lkl_cpu_hook_handed(owner);
++	if (lkl_ops->cpu_handed)
++		lkl_ops->cpu_handed(owner);
  	lkl_ops->mutex_unlock(cpu.lock);
  }
  
-@@ -96,6 +110,7 @@ int lkl_cpu_get(void)
+@@ -96,6 +100,8 @@ int lkl_cpu_get(void)
  {
  	int ret;
  
-+	lkl_cpu_hook_taken();   /* gx: from the asking, waiting included */
++	if (lkl_ops->cpu_asked)   /* gx: from the asking, waiting included */
++		lkl_ops->cpu_asked();
  	ret = __cpu_try_get_lock(1);
  
  	while (ret == 0) {
-@@ -145,6 +160,7 @@ void lkl_cpu_put(void)
+@@ -145,6 +151,8 @@ void lkl_cpu_put(void)
  	}
  
  	cpu.owner = 0;
-+	lkl_cpu_hook_released();
++	if (lkl_ops->cpu_released)
++		lkl_ops->cpu_released();
  
  	lkl_ops->mutex_unlock(cpu.lock);
  }
