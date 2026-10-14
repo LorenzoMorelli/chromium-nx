@@ -834,17 +834,20 @@ static void know_thread(Handle handle, const char *what)
 /* The guest's threads by name: the priorities above. */
 void host_thread_named(uint64_t thread, const char *name)
 {
+	/* The threads a video goes through, from the demuxer to the screen
+	 * and the sound: the third core is theirs alone (see start_thread()). */
 	static const struct { const char *name; int prio; } named[] = {
-		{ "AudioThread", AUDIO_PRIO }, { "AudioOutputDevice", AUDIO_PRIO },
+		{ "AudioThread", AUDIO_PRIO }, { "AudioOutputDevi", AUDIO_PRIO },
 		{ "Chrome_InProcGp", DRAWING_PRIO }, { "VizCompositorTh", DRAWING_PRIO },
 		{ "Compositor", DRAWING_PRIO }, { "Media", DRAWING_PRIO },
-		{ "CompositorTileW", DRAWING_PRIO },
+		{ "CompositorTileW", DRAWING_PRIO }, { "VideoFrameCompo", DRAWING_PRIO },
 	};
 
 	for (size_t i = 0; i < sizeof(named) / sizeof(named[0]); i++)
 		if (!strcmp(name, named[i].name)) {
 			nx_thread_base_priority((Handle)thread, named[i].prio);
 			svcSetThreadPriority((Handle)thread, named[i].prio);
+			svcSetThreadCoreMask((Handle)thread, 2, 0x4);
 			return;
 		}
 }
@@ -1035,7 +1038,11 @@ static int start_thread(void (*fn)(void *), void *arg, size_t stack)
 		 * tied to one core waits for the others tied to it, a time slice
 		 * at a time, while the other cores sit idle (Chromium ran at 28
 		 * frames a second with no thread above 40% of a processor). */
-		svcSetThreadCoreMask(s->thread.handle, core, 0x7);
+		/* On the first two cores: the third is the video's (the threads
+		 * named in host_thread_named() go there), out of the reach of a
+		 * page's script, which at the same priority would have them
+		 * wait a slice at a time at every step of a picture. */
+		svcSetThreadCoreMask(s->thread.handle, core % 2, 0x3);
 		know_thread(s->thread.handle, "ours");
 		rc = threadStart(&s->thread);
 		if (R_FAILED(rc))
