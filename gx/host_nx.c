@@ -94,6 +94,7 @@
  * kernel and the display 0x2C). The sound first, then what draws.
  */
 void nx_thread_base_priority(Handle handle, s32 prio);   /* nx_host.c: the boost table */
+void nx_report_holds(void);   /* nx_host.c: who held the kernel's processor */
 #define AUDIO_PRIO 0x2D
 #define DRAWING_PRIO 0x31
 
@@ -2873,6 +2874,7 @@ static void watchdog(void *arg)
 		latency_report();
 		hitch_report();
 		gx_report_calls();
+		nx_report_holds();
 		wl_report();
 		gmem_report();
 		if (gl_swaps != swaps) {

@@ -1476,10 +1476,26 @@ long gmem_madvise(uint64_t addr, uint64_t len, int advice)
 			 * PartitionAlloc decommits): giving it back would cut the
 			 * host's mapping in pieces. What has no access goes back
 			 * by whole units, below. */
-			memset(arena + p * GX_PAGE, 0, (q - p) * GX_PAGE);
-			if (!(state & PG_PROT))
-				for (uint64_t k = p; k < q; k++)
-					set_bit(page_discarded, k);
+			/* Zeroed a couple of MB at a time with the lock let go
+			 * between (a run of hundreds of MB, V8's, kept every other
+			 * thread's memory waiting for as long as the memset), and
+			 * each chunk looked at again once the lock is back: it is
+			 * zeroed only if it is still what it was. */
+			for (uint64_t z = p, ze; z < q; z = ze) {
+				ze = z + (2UL << 20) / GX_PAGE < q ? z + (2UL << 20) / GX_PAGE : q;
+				if (z > p) {
+					host_lock_release(lock);
+					host_lock_acquire(lock);
+					for (uint64_t k = z; k < ze; k++)
+						if (page_state[k] != state)
+							goto changed;
+				}
+				memset(arena + z * GX_PAGE, 0, (ze - z) * GX_PAGE);
+				if (!(state & PG_PROT))
+					for (uint64_t k = z; k < ze; k++)
+						set_bit(page_discarded, k);
+			}
+changed:
 		} else if (!(state & PG_PROT)) {
 			host_decommit(arena + p * GX_PAGE, (q - p) * GX_PAGE);
 			set_states(p, PG_USED, q - p);

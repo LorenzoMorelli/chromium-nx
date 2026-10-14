@@ -13,6 +13,7 @@
 #include <switch.h>
 
 #include <lkl_host.h>
+#include "gx.h"
 #include "iomem.h"
 #include "jmp_buf.h"
 
@@ -212,6 +213,7 @@ static struct {
 	Handle handle;
 	s32 base;        /* the thread's own priority, read once */
 	int boosted;
+	u64 got_at;      /* when it got the kernel's processor, while it has it */
 } boosted[MAX_BOOSTED];
 static Mutex boost_lock;
 
@@ -280,21 +282,120 @@ void nx_thread_base_priority(Handle handle, s32 prio)
 	mutexUnlock(&boost_lock);
 }
 
+/*
+ * gx: how long the kernel's processor is held, and by what: the holder's
+ * system call (gx's record of the thread, gx.h) when it lets go, the
+ * longest and the sum per call, for the host's report every 10 s. A guest
+ * thread that holds it long holds every thread that needs the kernel.
+ */
+#define HOLD_CALLS 512
+static struct {
+	u64 longest, total;
+	unsigned count;
+} holds[HOLD_CALLS];
+static u64 hold_kernel_longest, hold_kernel_total;   /* the kernel's own threads */
+
+static long holder_call(Handle handle)
+{
+	for (int i = 0; i < GX_MAX_THREADS; i++)
+		if (gx_tp_tab[i].guest_tp != ~0UL && gx_tp_tab[i].thread &&
+		    gx_tp_tab[i].thread->host_id == handle)
+			return gx_tp_tab[i].thread->nr;
+	return -1;
+}
+
+static void hold_ends(Handle handle)
+{
+	int i;
+	u64 took = 0;
+
+	mutexLock(&boost_lock);
+	i = boost_slot(handle);
+	if (i >= 0 && boosted[i].got_at) {
+		took = armTicksToNs(armGetSystemTick() - boosted[i].got_at);
+		boosted[i].got_at = 0;
+	}
+	mutexUnlock(&boost_lock);
+	if (took) {
+		long nr = holder_call(handle);
+
+		if (nr >= 0 && nr < HOLD_CALLS) {
+			holds[nr].total += took;
+			holds[nr].count++;
+			if (took > holds[nr].longest)
+				holds[nr].longest = took;
+		} else {
+			hold_kernel_total += took;
+			if (took > hold_kernel_longest)
+				hold_kernel_longest = took;
+		}
+	}
+}
+
+void nx_report_holds(void)
+{
+	char text[240] = "";
+	size_t used = 0;
+
+	for (int n = 0; n < 5; n++) {
+		int best = -1;
+
+		for (int nr = 0; nr < HOLD_CALLS; nr++)
+			if (holds[nr].total > 1000000ULL && (best < 0 || holds[nr].total > holds[best].total))
+				best = nr;
+		if (best < 0)
+			break;
+		used += snprintf(text + used, sizeof(text) - used, " sys%d %lu ms in all (%lu at most, %u times)", best,
+				 (unsigned long)(holds[best].total / 1000000), (unsigned long)(holds[best].longest / 1000000),
+				 holds[best].count);
+		holds[best].total = 0;
+		if (used >= sizeof(text) - 1)
+			break;
+	}
+	memset(holds, 0, sizeof(holds));
+	if (text[0] || hold_kernel_total)
+		host_log("gx: kernel held:%s; by its own threads %lu ms in all, %lu at most\n", text,
+			 (unsigned long)(hold_kernel_total / 1000000), (unsigned long)(hold_kernel_longest / 1000000));
+	hold_kernel_total = hold_kernel_longest = 0;
+}
+
 void lkl_cpu_hook_taken(void)
 {
 	boost(threadGetCurHandle());
 }
 
+void lkl_cpu_hook_got(void)
+{
+	Handle handle = threadGetCurHandle();
+	int i;
+
+	mutexLock(&boost_lock);
+	i = boost_slot(handle);
+	if (i >= 0)
+		boosted[i].got_at = armGetSystemTick();
+	mutexUnlock(&boost_lock);
+}
+
 void lkl_cpu_hook_released(void)
 {
+	hold_ends(threadGetCurHandle());
 	unboost(threadGetCurHandle());
 }
 
 void lkl_cpu_hook_handed(lkl_thread_t to)
 {
+	hold_ends(threadGetCurHandle());
 	unboost(threadGetCurHandle());
-	if (to)
+	if (to) {
+		int i;
+
 		boost(((Thread *)to)->handle);
+		mutexLock(&boost_lock);
+		i = boost_slot(((Thread *)to)->handle);
+		if (i >= 0)
+			boosted[i].got_at = armGetSystemTick();
+		mutexUnlock(&boost_lock);
+	}
 }
 
 static lkl_thread_t nx_thread_create(void (*f)(void *), void *arg)

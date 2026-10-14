@@ -1,8 +1,8 @@
 diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
-index 4afab4817..969de238d 100644
+index 4afab4817..8e5ffd46f 100644
 --- a/arch/lkl/kernel/cpu.c
 +++ b/arch/lkl/kernel/cpu.c
-@@ -53,6 +53,16 @@ struct lkl_cpu {
+@@ -53,6 +53,17 @@ struct lkl_cpu {
  	struct lkl_sem *shutdown_sem;
  } cpu;
  
@@ -13,13 +13,23 @@ index 4afab4817..969de238d 100644
 + * everyone). Nothing, where the host does not care.
 + */
 +void __attribute__((weak)) lkl_cpu_hook_taken(void) {}
++void __attribute__((weak)) lkl_cpu_hook_got(void) {}
 +void __attribute__((weak)) lkl_cpu_hook_released(void) {}
 +void __attribute__((weak)) lkl_cpu_hook_handed(lkl_thread_t to) {}
 +
  static int __cpu_try_get_lock(int n)
  {
  	lkl_thread_t self;
-@@ -89,6 +99,7 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
+@@ -72,6 +83,8 @@ static int __cpu_try_get_lock(int n)
+ 
+ 	cpu.owner = self;
+ 	cpu.count++;
++	if (cpu.count == 1)
++		lkl_cpu_hook_got();
+ 
+ 	return 1;
+ }
+@@ -89,6 +102,7 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
  	if (cpu.count > 1)
  		lkl_bug("bad count while changing owner\n");
  	cpu.owner = owner;
@@ -27,7 +37,7 @@ index 4afab4817..969de238d 100644
  	lkl_ops->mutex_unlock(cpu.lock);
  }
  
-@@ -96,6 +107,7 @@ int lkl_cpu_get(void)
+@@ -96,6 +110,7 @@ int lkl_cpu_get(void)
  {
  	int ret;
  
@@ -35,7 +45,7 @@ index 4afab4817..969de238d 100644
  	ret = __cpu_try_get_lock(1);
  
  	while (ret == 0) {
-@@ -145,6 +157,7 @@ void lkl_cpu_put(void)
+@@ -145,6 +160,7 @@ void lkl_cpu_put(void)
  	}
  
  	cpu.owner = 0;
