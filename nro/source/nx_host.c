@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+const char *host_thread_known(uint64_t handle);   /* host_nx.c: what a thread is known as */
+void host_thread_forget(unsigned int handle);    /* host_nx.c: a thread closed (a Handle) */
 #include <malloc.h>
 
 #include <switch.h>
@@ -19,6 +21,9 @@
 
 #define NX_THREAD_STACK  0x40000  /* 256 KB por thread do kernel */
 #define NX_THREAD_PRIO   0x2C
+/* The host's work on a guest thread (the video's decode and copy, video.c):
+ * below the kernel and the sound, above anything the browser asks for. */
+#define NX_WORK_PRIO     0x30
 #define NX_THREAD_CORE   (-2)
 
 /*
@@ -213,6 +218,9 @@ static struct {
 	Handle handle;
 	s32 base;        /* the thread's own priority, read once */
 	int boosted;
+	int working;     /* in the host's work: NX_WORK_PRIO unless boosted */
+	char comm[16];   /* the kernel task it runs, as last told */
+	u64 cpu_at_got;  /* its processor time when it got the kernel's processor */
 	u64 got_at;      /* when it got the kernel's processor, while it has it */
 } boosted[MAX_BOOSTED];
 static Mutex boost_lock;
@@ -239,34 +247,95 @@ static int boost_slot(Handle handle)
 	return free;
 }
 
+/* What the thread should be at, from its slot: the kernel's priority while
+ * it holds the kernel, the work's while in the host's work, its own else;
+ * never lower than its own. */
+static s32 due_priority(int i)
+{
+	s32 prio = boosted[i].base;
+
+	if (boosted[i].boosted && NX_THREAD_PRIO < prio)
+		prio = NX_THREAD_PRIO;
+	else if (boosted[i].working && NX_WORK_PRIO < prio)
+		prio = NX_WORK_PRIO;
+	return prio;
+}
+
 static void boost(Handle handle)
 {
-	int i, set = 0;
+	int i;
+	s32 prio = -1;
 
 	mutexLock(&boost_lock);
 	i = boost_slot(handle);
-	if (i >= 0 && !boosted[i].boosted && boosted[i].base > NX_THREAD_PRIO) {
+	if (i >= 0 && !boosted[i].boosted) {
 		boosted[i].boosted = 1;
-		set = 1;
+		prio = due_priority(i);
 	}
 	mutexUnlock(&boost_lock);
-	if (set)
-		svcSetThreadPriority(handle, NX_THREAD_PRIO);
+	if (prio >= 0)
+		svcSetThreadPriority(handle, prio);
 }
 
 static void unboost(Handle handle)
 {
-	int i, base = -1;
+	int i;
+	s32 prio = -1;
 
 	mutexLock(&boost_lock);
 	i = boost_slot(handle);
 	if (i >= 0 && boosted[i].boosted) {
 		boosted[i].boosted = 0;
-		base = boosted[i].base;
+		prio = due_priority(i);
 	}
 	mutexUnlock(&boost_lock);
-	if (base >= 0)
-		svcSetThreadPriority(handle, base);
+	if (prio >= 0)
+		svcSetThreadPriority(handle, prio);
+}
+
+/* The host's work on a guest thread begins (working = 1) or ends. */
+void nx_thread_working(Handle handle, int working)
+{
+	int i;
+	s32 prio = -1;
+
+	mutexLock(&boost_lock);
+	i = boost_slot(handle);
+	if (i >= 0 && boosted[i].working != working) {
+		boosted[i].working = working;
+		prio = due_priority(i);
+	}
+	mutexUnlock(&boost_lock);
+	if (prio >= 0)
+		svcSetThreadPriority(handle, prio);
+}
+
+/*
+ * A thread made, with the priority it was made at, and a thread closed. The
+ * table is by handle, and Horizon gives a closed thread's handle to the
+ * next thread made: without this, a worker of the browser made after a
+ * kernel thread (a kworker) had gone found the kworker's slot, base 0x2C,
+ * and the first unboost put it at 0x2C for good, where it is not
+ * time-sliced and nothing of the kernel's, at the same priority, could
+ * take its core from it (run 56: three such workers, 300 ms each, the
+ * kernel and every other thread waiting the whole while). The lazy slot
+ * (boost_slot) reads a priority that may be an inherited one at the time,
+ * so what is known is said outright.
+ */
+void nx_thread_register(Handle handle, s32 base)
+{
+	int i;
+
+	mutexLock(&boost_lock);
+	i = boost_slot(handle);
+	if (i >= 0) {
+		boosted[i].base = base;
+		boosted[i].boosted = 0;
+		boosted[i].working = 0;
+		boosted[i].got_at = 0;
+		boosted[i].comm[0] = 0;
+	}
+	mutexUnlock(&boost_lock);
 }
 
 /* A thread whose own priority the host changes (host_nx.c, by name): the
@@ -282,6 +351,20 @@ void nx_thread_base_priority(Handle handle, s32 prio)
 	mutexUnlock(&boost_lock);
 }
 
+/* And what it is at, with the boosts: for the report. */
+s32 nx_thread_base_priority_of(Handle handle)
+{
+	int i;
+	s32 prio = -1;
+
+	mutexLock(&boost_lock);
+	i = boost_slot(handle);
+	if (i >= 0)
+		prio = boosted[i].base;
+	mutexUnlock(&boost_lock);
+	return prio;
+}
+
 /*
  * gx: how long the kernel's processor is held, and by what: the holder's
  * system call (gx's record of the thread, gx.h) when it lets go, the
@@ -294,6 +377,64 @@ static struct {
 	unsigned count;
 } holds[HOLD_CALLS];
 static u64 hold_kernel_longest, hold_kernel_total;   /* the kernel's own threads */
+/* Those by the thread, for the report to name them (host_nx.c knows the
+ * threads it started, and the kernel's by their making). */
+#define OWN_HOLDERS 64
+static struct {
+	Handle handle;
+	u64 longest, total;
+	u64 ran, longest_ran;   /* processor time within: work, or waiting */
+	unsigned count;
+	char comm[16];   /* the kernel's name for what ran there last */
+} own_holds[OWN_HOLDERS];
+/* Who has the kernel's processor now, for the host's hitch samples. */
+static Handle owner_now;
+static char owner_comm[16];
+static u64 owner_since;
+
+/* nx_thread_register()'s other half: the handle is about to be closed. */
+void nx_thread_forget(Handle handle)
+{
+	mutexLock(&boost_lock);
+	for (int i = 0; i < MAX_BOOSTED; i++)
+		if (boosted[i].handle == handle)
+			memset(&boosted[i], 0, sizeof(boosted[i]));
+	if (owner_now == handle)
+		owner_now = 0;
+	for (int k = 0; k < OWN_HOLDERS; k++)
+		if (own_holds[k].handle == handle)
+			memset(&own_holds[k], 0, sizeof(own_holds[k]));
+	mutexUnlock(&boost_lock);
+}
+
+
+static u64 thread_ticks(Handle handle)
+{
+	u64 ticks = 0;
+
+	svcGetInfo(&ticks, InfoType_ThreadTickCount, handle, (u64)-1);
+	return ticks;
+}
+
+/* "held by <what> <task> for N ms" or "free", into out. */
+void nx_kernel_owner(char *out, size_t room)
+{
+	Handle handle;
+	u64 since;
+	char comm[16];
+
+	mutexLock(&boost_lock);
+	handle = owner_now;
+	since = owner_since;
+	strncpy(comm, owner_comm, sizeof(comm) - 1);
+	comm[sizeof(comm) - 1] = 0;
+	mutexUnlock(&boost_lock);
+	if (!handle)
+		snprintf(out, room, " kernel:free");
+	else
+		snprintf(out, room, " kernel:%s/%s/%lums", host_thread_known(handle), comm[0] ? comm : "?",
+			 (unsigned long)(armTicksToNs(armGetSystemTick() - since) / 1000000));
+}
 
 static long holder_call(Handle handle)
 {
@@ -304,17 +445,33 @@ static long holder_call(Handle handle)
 	return -1;
 }
 
-static void hold_ends(Handle handle)
+/* comm: the kernel's name of the task, if the kernel said (the one it told
+ * when it handed the processor over, otherwise). */
+static void hold_ends(Handle handle, const char *comm)
 {
 	int i;
 	u64 took = 0;
+	char name[16] = "";
+
+	u64 ran = 0;
 
 	mutexLock(&boost_lock);
 	i = boost_slot(handle);
-	if (i >= 0 && boosted[i].got_at) {
-		took = armTicksToNs(armGetSystemTick() - boosted[i].got_at);
-		boosted[i].got_at = 0;
+	if (i >= 0) {
+		if (comm)
+			strncpy(boosted[i].comm, comm, sizeof(boosted[i].comm) - 1);
+		strncpy(name, boosted[i].comm, sizeof(name) - 1);
+		if (boosted[i].got_at) {
+			took = armTicksToNs(armGetSystemTick() - boosted[i].got_at);
+			/* Its processor time meanwhile, for the long ones only: a
+			 * system call on the hottest path there is. */
+			if (took >= 10000000ULL)
+				ran = armTicksToNs(thread_ticks(handle) - boosted[i].cpu_at_got);
+			boosted[i].got_at = 0;
+		}
 	}
+	if (owner_now == handle)
+		owner_now = 0;
 	mutexUnlock(&boost_lock);
 	if (took) {
 		long nr = holder_call(handle);
@@ -325,17 +482,41 @@ static void hold_ends(Handle handle)
 			if (took > holds[nr].longest)
 				holds[nr].longest = took;
 		} else {
+			int free = -1, k;
+
 			hold_kernel_total += took;
 			if (took > hold_kernel_longest)
 				hold_kernel_longest = took;
+			for (k = 0; k < OWN_HOLDERS; k++) {
+				if (own_holds[k].handle == handle)
+					break;
+				if (free < 0 && !own_holds[k].handle)
+					free = k;
+			}
+			if (k == OWN_HOLDERS && free >= 0) {
+				k = free;
+				own_holds[k].handle = handle;
+			}
+			if (k < OWN_HOLDERS) {
+				own_holds[k].total += took;
+				own_holds[k].count++;
+				own_holds[k].ran += ran;
+				if (took > own_holds[k].longest) {
+					own_holds[k].longest = took;
+					own_holds[k].longest_ran = ran;
+				}
+				if (name[0])
+					strncpy(own_holds[k].comm, name, sizeof(own_holds[k].comm) - 1);
+			}
 		}
 	}
 }
 
 void nx_report_holds(void)
 {
-	char text[240] = "";
+	char text[480] = "";
 	size_t used = 0;
+	u64 worst = hold_kernel_longest;   /* the lines are for holds worth a look: 20 ms and up */
 
 	for (int n = 0; n < 5; n++) {
 		int best = -1;
@@ -348,15 +529,57 @@ void nx_report_holds(void)
 		used += snprintf(text + used, sizeof(text) - used, " sys%d %lu ms in all (%lu at most, %u times)", best,
 				 (unsigned long)(holds[best].total / 1000000), (unsigned long)(holds[best].longest / 1000000),
 				 holds[best].count);
+		if (holds[best].longest > worst)
+			worst = holds[best].longest;
 		holds[best].total = 0;
 		if (used >= sizeof(text) - 1)
 			break;
 	}
 	memset(holds, 0, sizeof(holds));
-	if (text[0] || hold_kernel_total)
+	if ((text[0] || hold_kernel_total) && worst >= 20000000ULL)
 		host_log("gx: kernel held:%s; by its own threads %lu ms in all, %lu at most\n", text,
 			 (unsigned long)(hold_kernel_total / 1000000), (unsigned long)(hold_kernel_longest / 1000000));
 	hold_kernel_total = hold_kernel_longest = 0;
+	/* The own threads that held it most, by name and handle. */
+	text[0] = 0;
+	used = 0;
+	worst = 0;
+	for (int n = 0; n < 4; n++) {
+		int best = -1;
+
+		for (int k = 0; k < OWN_HOLDERS; k++)
+			if (own_holds[k].total > 5000000ULL && (best < 0 || own_holds[k].total > own_holds[best].total))
+				best = k;
+		if (best < 0)
+			break;
+		{
+			s32 prio = -1, ideal = -1;
+			u64 mask = 0;
+
+			svcGetThreadPriority(&prio, own_holds[best].handle);
+			svcGetThreadCoreMask(&ideal, &mask, own_holds[best].handle);
+			used += snprintf(text + used, sizeof(text) - used,
+					 " %s %#x %s@%x/c%d:%lx %lu ms (%lu at most, ran %lu of it; ran %lu in all, %u times)",
+					 host_thread_known(own_holds[best].handle), own_holds[best].handle,
+					 own_holds[best].comm[0] ? own_holds[best].comm : "?", prio, ideal, (unsigned long)mask,
+					 (unsigned long)(own_holds[best].total / 1000000),
+					 (unsigned long)(own_holds[best].longest / 1000000),
+					 (unsigned long)(own_holds[best].longest_ran / 1000000),
+					 (unsigned long)(own_holds[best].ran / 1000000), own_holds[best].count);
+		}
+		if (own_holds[best].longest > worst)
+			worst = own_holds[best].longest;
+		own_holds[best].total = 0;
+		if (used >= sizeof(text) - 1)
+			break;
+	}
+	for (int k = 0; k < OWN_HOLDERS; k++) {
+		own_holds[k].total = own_holds[k].longest = 0;
+		own_holds[k].ran = own_holds[k].longest_ran = 0;
+		own_holds[k].count = 0;
+	}
+	if (text[0] && worst >= 20000000ULL)
+		host_log("gx: kernel held by its own threads, the most:%s\n", text);
 }
 
 static void lkl_cpu_hook_taken(void)
@@ -371,31 +594,53 @@ static void lkl_cpu_hook_got(void)
 
 	mutexLock(&boost_lock);
 	i = boost_slot(handle);
-	if (i >= 0)
+	if (i >= 0) {
 		boosted[i].got_at = armGetSystemTick();
+		boosted[i].cpu_at_got = thread_ticks(handle);
+		owner_now = handle;
+		owner_since = boosted[i].got_at;
+		strncpy(owner_comm, boosted[i].comm, sizeof(owner_comm) - 1);
+	}
 	mutexUnlock(&boost_lock);
 }
 
-static void lkl_cpu_hook_released(void)
+static void lkl_cpu_hook_released(const char *comm)
 {
-	hold_ends(threadGetCurHandle());
+	hold_ends(threadGetCurHandle(), comm);
 	unboost(threadGetCurHandle());
 }
 
-static void lkl_cpu_hook_handed(lkl_thread_t to)
+/* The thread switching out hands the kernel to the one switching in. It
+ * keeps the holder's priority until it has woken that one (handed_over,
+ * below): put back at the guest's priority first, on cores full of threads
+ * of that priority it could be rotated out before the waking, and the
+ * kernel stood still for the round (run 54: holds of 50-150 ms by threads
+ * that never ran during them). */
+static void lkl_cpu_hook_handed(lkl_thread_t to, const char *comm)
 {
-	hold_ends(threadGetCurHandle());
-	unboost(threadGetCurHandle());
+	hold_ends(threadGetCurHandle(), NULL);
 	if (to) {
 		int i;
 
 		boost(((Thread *)to)->handle);
 		mutexLock(&boost_lock);
 		i = boost_slot(((Thread *)to)->handle);
-		if (i >= 0)
+		if (i >= 0) {
 			boosted[i].got_at = armGetSystemTick();
+			boosted[i].cpu_at_got = thread_ticks(((Thread *)to)->handle);
+				if (comm)
+				strncpy(boosted[i].comm, comm, sizeof(boosted[i].comm) - 1);
+			owner_now = ((Thread *)to)->handle;
+			owner_since = boosted[i].got_at;
+			strncpy(owner_comm, boosted[i].comm, sizeof(owner_comm) - 1);
+		}
 		mutexUnlock(&boost_lock);
 	}
+}
+
+static void lkl_cpu_hook_handed_over(void)
+{
+	unboost(threadGetCurHandle());
 }
 
 static lkl_thread_t nx_thread_create(void (*f)(void *), void *arg)
@@ -412,9 +657,11 @@ static lkl_thread_t nx_thread_create(void (*f)(void *), void *arg)
 		free(t);
 		return 0;
 	}
+	nx_thread_register(t->handle, NX_THREAD_PRIO);
 	rc = threadStart(t);
 	if (R_FAILED(rc)) {
 		oplog("thread_start FAIL rc", (void *)(uintptr_t)rc);
+		nx_thread_forget(t->handle);
 		threadClose(t);
 		free(t);
 		return 0;
@@ -443,6 +690,7 @@ static int nx_thread_join(lkl_thread_t tid)
 	oplog("thread_join>", t);
 	if (R_FAILED(threadWaitForExit(t)))
 		return -1;
+	host_thread_forget(t->handle);   /* host_nx.c: its labels, and this table */
 	threadClose(t);
 	free(t);
 	oplog("thread_join<", t);
@@ -602,7 +850,9 @@ static void *nx_timer_alloc(void (*fn)(void))
 		free(t);
 		return NULL;
 	}
+	nx_thread_register(t->thread.handle, 0x20);
 	if (R_FAILED(threadStart(&t->thread))) {
+		host_thread_forget(t->thread.handle);
 		threadClose(&t->thread);
 		free(t);
 		return NULL;
@@ -634,6 +884,7 @@ static void nx_timer_free(void *timer)
 	condvarWakeAll(&t->cv);
 	mutexUnlock(&t->m);
 	threadWaitForExit(&t->thread);
+	host_thread_forget(t->thread.handle);
 	threadClose(&t->thread);
 	free(t);
 }
@@ -680,6 +931,7 @@ struct lkl_host_operations lkl_host_ops = {
 	.cpu_got = lkl_cpu_hook_got,
 	.cpu_released = lkl_cpu_hook_released,
 	.cpu_handed = lkl_cpu_hook_handed,
+	.cpu_handed_over = lkl_cpu_hook_handed_over,
 
 	.print = nx_print,
 	.panic = nx_panic,

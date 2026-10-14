@@ -82,9 +82,16 @@ CODE_BEGIN __libnx_exception_entry
     mov w2, #0x15
 0:  cmp w2, #0x15               // svc
     beq 1f
+    // By what the kernel says of it first (w0): a jump refused came once
+    // (run 51) with an ESR whose class was neither abort, went unhandled,
+    // and the thread died holding the browser's locks.
+    cmp w0, #0x100              // ThreadExceptionDesc_InstructionAbort
+    beq 1f
     cmp w2, #0x20               // instruction abort
     beq 1f
     cmp w2, #0x24               // data abort
+    beq 1f
+    cmp w0, #0x101              // ThreadExceptionDesc_Other: a data abort, mostly
     bne .Lgx_not_ours
 1:  mov x3, sp
     // The stack to use is the one the thread was on (sp of the context),
@@ -117,9 +124,14 @@ CODE_BEGIN __libnx_exception_entry
     add x0, x1, #88             // where the thread goes on from
     bl gx_nx_svc
     b 4f
-3:  ldr x0, [x1, #112]          // the address that was refused
-    cmp w2, #0x20
-    cset w1, eq                 // as a jump?
+3:  cmp w2, #0x20
+    cset w4, eq                 // as a jump? by the class,
+    cmp w0, #0x100
+    cset w5, eq                 // or by what the kernel says
+    orr w4, w4, w5
+    ldr x0, [x1, #112]          // the address that was refused (x1: the context, read before w1 is set)
+    ldr w2, [x1, #108]          // and the esr: its fault status says whether it was the permission
+    mov w1, w4
     bl gx_nx_fault
 4:  mov w7, w0
     mov x4, sp

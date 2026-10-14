@@ -122,6 +122,7 @@ void gmem_report(void);
 int gmem_fault(uint64_t addr, int exec);
 uint64_t gmem_unit_states(uint64_t addr, char *text, size_t room);
 int gmem_page_state(uint64_t addr);
+const char *gmem_fault_refused(uint64_t addr, int *state, int *exec);   /* why the last one was not turned around */
 
 /* gelf.c */
 struct gx_image {
@@ -183,6 +184,12 @@ uint64_t host_thread_self(void);
  * priority of its own. */
 void host_thread_named(uint64_t thread, const char *name);
 void host_thread_scheduling(uint64_t thread, int policy);
+void host_thread_nice(uint64_t thread, const char *name, int nice);   /* setpriority(): the browser's own asking */
+/* The host's own work on a guest thread (the video's decode and copy): at
+ * the host's priority while it lasts, not the guest's. */
+void host_work_begin(void);
+void host_work_end(void);
+void host_thread_call_me(const char *what);   /* a thread of the host's says what it is for */
 /* The calling host thread is on the drawing path (the Wayland loop grants
  * the browser its frames): the priority of what draws, above the guest's. */
 void host_thread_drawing(void);
@@ -196,6 +203,12 @@ void host_exit(int code) __attribute__((noreturn));
 void host_console_write(int fd, const void *buf, size_t len);
 uint64_t host_hwcap(int which);
 uint64_t host_now_ns(void);   /* a clock that only goes forward */
+/* The host's own futex, where its kernel has one: sleep while *addr == val
+ * (ns < 0: without end; 0, -GX_EAGAIN, -GX_ETIMEDOUT, -GX_EINTR) and wake up
+ * to n sleepers on addr (0, or -GX_ENOSYS where there is no such thing and
+ * gsys.c keeps its own list). */
+long host_futex_wait(uint32_t *addr, uint32_t val, int64_t ns);
+long host_futex_wake(uint32_t *addr, int n);
 /* The screen's refreshes so far, and when the last one was (host_now_ns()):
  * 0 where the host has no such thing, and frames go on a timer. */
 uint64_t host_vblank(uint64_t *when);

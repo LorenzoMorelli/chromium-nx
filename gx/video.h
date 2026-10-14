@@ -26,6 +26,9 @@ void video_report(void);
 /* How far apart the pictures of the video being played are meant to be
  * shown, in nanoseconds: 0 if none was handed out in the last two seconds. */
 uint64_t video_frame_interval(uint64_t now);
+/* For a hitch's line: how long ago the last packet came in and the last
+ * picture went out, and whether the video's thread is in here now. */
+void video_describe(uint64_t now, char *out, size_t room);
 
 long gx_video_available(void);
 long gx_video_open(const uint8_t *extradata, long size);

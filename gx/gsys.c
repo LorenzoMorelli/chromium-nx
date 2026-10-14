@@ -83,16 +83,19 @@ void gx_set_cpus(int count)
 }
 
 static struct gx_thread threads[GX_MAX_THREADS];
+static uint64_t threads_first_seen;   /* when the first guest thread came: for the first table */
 static int thread_used[GX_MAX_THREADS];
 static int next_tid = 101;
 static int live_threads = 1;
 static struct host_lock *big_lock;
+static struct host_lock *long_file_lock;   /* the long file calls, below */
 
 static void lock(void)
 {
 	if (!big_lock) {
 		/* Still single-threaded the first time: clone() takes it first. */
 		big_lock = host_lock_new();
+		long_file_lock = host_lock_new();
 	}
 	host_lock_acquire(big_lock);
 }
@@ -169,12 +172,45 @@ static int64_t timeout_ns(const struct lkl_timespec *ts, int absolute, int clock
 	return ns < 0 ? 0 : ns;
 }
 
+/*
+ * The host's kernel does them where it can (host_futex_wait/wake: Horizon's
+ * address arbiter, Linux's futex): keyed by address, no lock of ours.
+ * The list below, under big_lock, was what they went through before, and
+ * on the console it was a hitch of its own: Horizon hands a mutex over to
+ * the thread it wakes, so after every futex_wake and every condvar signal
+ * big_lock belonged to a thread not yet running, and at the guest's
+ * priority on three full cores that is up to a rotation of 10 ms per
+ * runnable thread (run 55: 35-80 ms). Every thread doing anything with a
+ * futex meanwhile waited for it: the whole browser, one convoy per wake.
+ * A bitset other than "any" is not told apart (nothing here uses one), a
+ * requeue wakes the ones it would have moved: they go back to sleep on the
+ * other address by themselves.
+ */
+static int host_futexes = -1;   /* -1: not asked yet */
+
+static int host_has_futexes(void)
+{
+	if (host_futexes < 0) {
+		uint32_t probe = 1;
+
+		host_futexes = host_futex_wake(&probe, 0) != -GX_ENOSYS;
+	}
+	return host_futexes;
+}
+
 static long futex_wait(struct gx_thread *self, uint32_t *addr, uint32_t val, int64_t ns,
 		       uint32_t bitset)
 {
 	struct waiter w = { addr, bitset, 0, NULL, NULL }, **p;
 	long ret = 0;
 
+	if (host_has_futexes()) {
+		static int said;
+
+		if (bitset != ~0u && !said++)
+			host_log("gx: futex: a wait with a bitset of %#x is taken as any\n", bitset);
+		return host_futex_wait(addr, val, ns);
+	}
 	lock();
 	if (__atomic_load_n(addr, __ATOMIC_SEQ_CST) != val) {
 		unlock();
@@ -206,6 +242,16 @@ static long futex_wake(uint32_t *addr, int n, uint32_t bitset, uint32_t *addr2, 
 {
 	long count = 0;
 
+	if (host_has_futexes()) {
+		static int said;
+
+		if ((bitset != ~0u || addr2) && !said++)
+			host_log("gx: futex: a wake with a bitset of %#x%s is taken as plain\n", bitset,
+				 addr2 ? " and a requeue" : "");
+		if (addr2 && n2 > 0 && n < 0x7fffffff - n2)
+			n += n2;
+		return host_futex_wake(addr, n);
+	}
 	lock();
 	for (struct waiter *w = waiters; w; w = w->next) {
 		if (w->addr != addr || w->woken || !(w->bitset & bitset))
@@ -277,6 +323,8 @@ static long do_clone(struct gx_frame *f)
 	for (int i = 0; i < GX_MAX_THREADS; i++) {
 		if (!thread_used[i]) {
 			thread_used[i] = 1;
+			if (!threads_first_seen)
+				threads_first_seen = host_now_ns();
 			t = &threads[i];
 			slot = i;
 			break;
@@ -780,11 +828,15 @@ void gx_report_kernel_memory(void)
 	line[strlen(line) - 1] = '\n';
 	host_log("%s", line);
 	/* The kernel keeps what it read of files in its memory, all of it it
-	 * can: a root image is read once into the guest's own memory and that
-	 * copy serves nothing, but it leaves the kernel's memory in crumbs, and
-	 * what needs a piece of some size (shared memory, a socket's buffer)
-	 * is then refused. It is told to let go when little is left. */
-	if (free_kb < (160 << 10) && cached_kb > (128 << 10)) {
+	 * can. It was told to let go whenever less than 160 MB was free, so
+	 * that what needs a piece of some size (shared memory, a socket's
+	 * buffer) found one: but the browser's program is faulted in through
+	 * that cache, a page at a time, and dropped it was read from the card
+	 * again at every fault, the kernel held for each read (run 42: the
+	 * first minute of a video stuttered on sys67). Now only when the
+	 * kernel is nearly out, and the kernel is given room for the program
+	 * (host_nx.c, KERNEL_ARGS). */
+	if (free_kb < (48 << 10) && cached_kb > (32 << 10)) {
 		static int said;
 		int drop = lkl_sys_open("/proc/sys/vm/drop_caches", LKL_O_WRONLY, 0);
 
@@ -853,6 +905,98 @@ void gx_report_kernel_memory(void)
 #define LONGEST_CALLS 512
 static uint64_t longest_call_ns[LONGEST_CALLS];
 
+/* The calls on files that took longest, and which file: run 43 kept the
+ * kernel's cache and the browser's program in it, and pread still held the
+ * kernel 30-40 ms at a time through the first minute of a video. */
+#define LONG_FILE_CALLS 4
+#define LONG_FILE_CALL_NS 10000000ULL
+static struct long_file_call {
+	uint64_t took;
+	long nr, len;
+	int fd;
+	char path[96];
+} long_file_calls[LONG_FILE_CALLS];
+
+static int is_file_call(long nr)
+{
+	return nr == 56 || nr == 63 || nr == 64 || nr == 67 || nr == 68 || nr == 82 ||
+	       nr == 83 || nr == 79 || nr == 48 || nr == 61 || nr == 35 || nr == 38;
+}
+
+static void note_file_call(struct gx_thread *self, long nr, uint64_t took)
+{
+	char path[256] = "";
+	int slot = 0;
+
+	if (!long_file_lock)
+		return;
+	for (int i = 1; i < LONG_FILE_CALLS; i++)
+		if (long_file_calls[i].took < long_file_calls[slot].took)
+			slot = i;
+	if (took <= long_file_calls[slot].took)
+		return;
+	/* The path: from the call itself when it names one, from the
+	 * kernel's table otherwise. */
+	if (nr == 56 || nr == 79 || nr == 48 || nr == 35 || nr == 38) {
+		if (self->args[1])
+			strncpy(path, (const char *)self->args[1], sizeof(path) - 1);
+	} else {
+		char link[32];
+		long n;
+
+		snprintf(link, sizeof(link), "/proc/self/fd/%d", (int)self->args[0]);
+		n = lkl_sys_readlinkat(LKL_AT_FDCWD, link, path, sizeof(path) - 1);
+		if (n > 0)
+			path[n] = 0;
+		else
+			snprintf(path, sizeof(path), "fd %d (%ld)", (int)self->args[0], n);
+		/* A pipe or a socket waits by nature: not a file call. */
+		if (n > 0 && path[0] != '/')
+			return;
+	}
+	host_lock_acquire(long_file_lock);
+	slot = 0;
+	for (int i = 1; i < LONG_FILE_CALLS; i++)
+		if (long_file_calls[i].took < long_file_calls[slot].took)
+			slot = i;
+	if (took > long_file_calls[slot].took) {
+		struct long_file_call *c = &long_file_calls[slot];
+		size_t len = strlen(path);
+
+		c->took = took;
+		c->nr = nr;
+		c->fd = (int)self->args[0];
+		c->len = (nr == 63 || nr == 64 || nr == 67 || nr == 68) ? (long)self->args[2] : 0;
+		/* The end of a long path: the name is what tells. */
+		if (len >= sizeof(c->path))
+			snprintf(c->path, sizeof(c->path), "...%s", path + len - (sizeof(c->path) - 4));
+		else
+			strcpy(c->path, path);
+	}
+	host_lock_release(long_file_lock);
+}
+
+static void report_file_calls(void)
+{
+	if (!long_file_lock)
+		return;
+	host_lock_acquire(long_file_lock);
+	for (int i = 0; i < LONG_FILE_CALLS; i++) {
+		struct long_file_call *c = &long_file_calls[i];
+
+		if (!c->took)
+			continue;
+		if (c->len)
+			host_log("gx: kernel: a long file call: sys%ld %lu ms, %ld KB of %s\n", c->nr,
+				 (unsigned long)(c->took / 1000000), c->len >> 10, c->path);
+		else
+			host_log("gx: kernel: a long file call: sys%ld %lu ms, %s\n", c->nr,
+				 (unsigned long)(c->took / 1000000), c->path);
+	}
+	memset(long_file_calls, 0, sizeof(long_file_calls));
+	host_lock_release(long_file_lock);
+}
+
 /* The five kinds of call that held the kernel longest since the last report. */
 void gx_report_calls(void)
 {
@@ -876,11 +1020,13 @@ void gx_report_calls(void)
 	memset(longest_call_ns, 0, sizeof(longest_call_ns));
 	if (text[0])
 		host_log("gx: kernel: the longest calls:%s\n", text);
+	report_file_calls();
 }
 
 void gx_report_threads(void)
 {
-	uint64_t now = host_now_ns(), elapsed = reported_at ? now - reported_at : 0;
+	/* The first table: since the first thread. */
+	uint64_t now = host_now_ns(), elapsed = reported_at ? now - reported_at : now - threads_first_seen;
 
 	reported_at = now;
 	host_log("gx: %lu syscalls so far, %d threads; the busy ones:\n",
@@ -913,6 +1059,17 @@ long gx_do_syscall(struct gx_frame *f)
 	}
 	if (f->x[8] == 119 && (f->x[0] == 0 || f->x[0] == self->tid))   /* sched_setscheduler, itself */
 		host_thread_scheduling(self->host_id, (int)f->x[1]);
+	if (f->x[8] == 140 && f->x[0] == 0) {   /* setpriority(PRIO_PROCESS, a thread or 0, nice) */
+		struct gx_thread *t = f->x[1] == 0 || (int)f->x[1] == self->tid ? self : NULL;
+
+		for (int i = 0; !t && i < GX_MAX_THREADS; i++)
+			if (thread_used[i] && threads[i].tid == (int)f->x[1])
+				t = &threads[i];
+		if (!t && gx_main_thread && gx_main_thread->tid == (int)f->x[1])
+			t = gx_main_thread;
+		if (t && t->host_id)
+			host_thread_nice(t->host_id, t->name, (int)f->x[2]);
+	}
 	__atomic_add_fetch(&syscall_count, 1, __ATOMIC_RELAXED);
 	{
 		/* How long the longest call of each kind took, for the report:
@@ -928,6 +1085,8 @@ long gx_do_syscall(struct gx_frame *f)
 		    nr != 115 && nr != 63 && nr != 207 && nr != 212 && nr != 260 && nr != 203 &&
 		    took > longest_call_ns[nr])
 			longest_call_ns[nr] = took;
+		if (took > LONG_FILE_CALL_NS && is_file_call(nr))
+			note_file_call(self, nr, took);
 	}
 	self->nr = -1;
 

@@ -1318,6 +1318,7 @@ static int listener = -1;
 
 static void wl_thread(void *arg)
 {
+	host_thread_call_me("wayland");
 	long params[6] = { listener, 0, 0 };
 
 	client = lkl_syscall(__lkl__NR_accept, params);

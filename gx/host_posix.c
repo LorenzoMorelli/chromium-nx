@@ -33,6 +33,8 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <ucontext.h>
@@ -315,6 +317,10 @@ void host_yield(void) { sched_yield(); }
  * kernel's scheduler is fair enough. */
 void host_thread_named(uint64_t thread, const char *name) {}
 void host_thread_scheduling(uint64_t thread, int policy) {}
+void host_thread_nice(uint64_t thread, const char *name, int nice) {}
+void host_work_begin(void) {}
+void host_work_end(void) {}
+void host_thread_call_me(const char *what) {}
 void host_thread_drawing(void) {}
 
 uint64_t host_thread_self(void) { return (uint64_t)pthread_self(); }
@@ -474,6 +480,23 @@ uint64_t host_vblank(uint64_t *when)
 
 	*when = count * 16666667ULL;
 	return count;
+}
+
+/* The same thing on Linux, which the guest would have done itself. */
+long host_futex_wait(uint32_t *addr, uint32_t val, int64_t ns)
+{
+	struct timespec ts = { ns / 1000000000LL, ns % 1000000000LL };
+
+	if (syscall(SYS_futex, addr, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, val, ns < 0 ? NULL : &ts, NULL, 0) == 0)
+		return 0;
+	return errno == EAGAIN ? -GX_EAGAIN : errno == ETIMEDOUT ? -GX_ETIMEDOUT : -GX_EINTR;
+}
+
+long host_futex_wake(uint32_t *addr, int n)
+{
+	if (n <= 0)
+		return 0;
+	return syscall(SYS_futex, addr, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, n, NULL, NULL, 0) < 0 ? 0 : 0;
 }
 
 uint64_t host_now_ns(void)

@@ -440,16 +440,40 @@ uint64_t gmem_unit_states(uint64_t addr, char *text, size_t room)
 	return (uint64_t)arena + first * GX_PAGE;
 }
 
+/* The last fault that was not turned around, for the host's report of the
+ * thread that died of it: the page's state as it was, and why. */
+static struct {
+	uint64_t addr;
+	int state, exec;
+	const char *why;
+} refused;
+
+const char *gmem_fault_refused(uint64_t addr, int *state, int *exec)
+{
+	if (!refused.why || refused.addr != addr)
+		return NULL;
+	*state = refused.state;
+	*exec = refused.exec;
+	return refused.why;
+}
+
 int gmem_fault(uint64_t addr, int exec)
 {
 	int prot = GX_PROT_READ | (exec ? GX_PROT_EXEC : GX_PROT_WRITE);
 	uint64_t first, end, at;
-	int ret = 0;
+	int ret = 0, state_was;
+	const char *why = "not compiled code";
 
-	if (!arena || !in_arena(addr, 1))
+	if (!arena || !in_arena(addr, 1)) {
+		refused.addr = addr;
+		refused.state = -1;
+		refused.exec = exec;
+		refused.why = "outside the arena";
 		return 0;
+	}
 	host_lock_acquire(lock);
 	at = page_of(addr);
+	state_was = page_state[at];
 	if (is_wx(page_state[at])) {
 		first = at & ~(WX_UNIT / GX_PAGE - 1);
 		end = first + WX_UNIT / GX_PAGE;
@@ -474,15 +498,23 @@ int gmem_fault(uint64_t addr, int exec)
 					count_committed(q - p, q);
 				}
 			}
-			if (failed && at >= p && at < q)
+			if (failed && at >= p && at < q) {
 				ret = 0;
-			else if (!failed && exec)
+				why = state & PG_COMMITTED ? "the host would not change the protection"
+							   : "the host would not commit the page";
+			} else if (!failed && exec)
 				host_flush_icache(run, (q - p) * GX_PAGE);
 		}
 		if (exec)
 			wx_to_exec++;
 		else
 			wx_to_write++;
+	}
+	if (!ret) {
+		refused.addr = addr;
+		refused.state = state_was;
+		refused.exec = exec;
+		refused.why = why;
 	}
 	host_lock_release(lock);
 	return ret;

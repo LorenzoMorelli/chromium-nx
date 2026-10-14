@@ -652,6 +652,7 @@ static void handle(const struct in_header *h, const uint8_t *arg)
 
 static void serve(void *arg)
 {
+	host_thread_call_me("fuse");
 	(void)arg;
 	for (;;) {
 		long n = lkl_sys_read(device, (char *)in_buffer, BUFFER_SIZE);

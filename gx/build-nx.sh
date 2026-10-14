@@ -63,7 +63,9 @@ fi
 git -C "$LINUX" apply --reverse --check "$SRC/lkl-cpu-priority.patch" 2>/dev/null ||
 	{ echo "lkl-cpu-priority.patch is neither applied nor applicable"; exit 1; }
 if [ ! -e "$LKL/lib/lkl.o" ]; then
-	make -C "$LKL" CROSS_COMPILE=$CROSS -j"$(nproc)" "$LKL/lib/lkl.o" >"$OUT/kernel.log" 2>&1 ||
+	# Not all the processors (JOBS to say how many): the kernel's build
+	# at full width has frozen the PC it runs on.
+	nice -n 15 make -C "$LKL" CROSS_COMPILE=$CROSS -j"${JOBS:-6}" "$LKL/lib/lkl.o" >"$OUT/kernel.log" 2>&1 ||
 		{ tail -n 40 "$OUT/kernel.log"; exit 1; }
 fi
 for opt in $OPTIONS; do

@@ -46,6 +46,11 @@ static struct host_lock *lock;
  * the time spent decoding them (waiting for the hardware included) and
  * copying them out. */
 static uint64_t copied, sent, decode_ns, copy_ns, slowest_decode_ns, slowest_copy_ns;
+/* And how much of that time the thread was running (host_thread_cpu_ns(host_thread_self())):
+ * the rest it spent waiting for a core, or for the hardware. */
+static uint64_t decode_cpu_ns, copy_cpu_ns, slowest_decode_cpu_ns, slowest_copy_cpu_ns;
+static uint64_t last_packet_ns, last_copy_ns;
+static volatile int inside;   /* a thread is in send or copy */
 /* How far apart the pictures of the stream are meant to be shown, and when the
  * last one was handed out: see video_frame_interval(). */
 static uint64_t frame_interval_ns, last_picture_ns;
@@ -74,11 +79,15 @@ void video_report(void)
 		return;
 	}
 	last = copied;
-	host_log("gx: video: %lu pictures; each %lu us to decode (%lu at most), %lu us to copy (%lu at most)\n",
+	host_log("gx: video: %lu pictures; each %lu us to decode (%lu at most, the thread ran %lu of them), %lu us to copy (%lu at most, ran %lu); ran %lu%% of the decode time, %lu%% of the copy time\n",
 		 (unsigned long)count, (unsigned long)(decode_ns / count / 1000),
-		 (unsigned long)(slowest_decode_ns / 1000), (unsigned long)(copy_ns / count / 1000),
-		 (unsigned long)(slowest_copy_ns / 1000));
+		 (unsigned long)(slowest_decode_ns / 1000), (unsigned long)(slowest_decode_cpu_ns / 1000),
+		 (unsigned long)(copy_ns / count / 1000), (unsigned long)(slowest_copy_ns / 1000),
+		 (unsigned long)(slowest_copy_cpu_ns / 1000),
+		 (unsigned long)(decode_ns ? decode_cpu_ns * 100 / decode_ns : 0),
+		 (unsigned long)(copy_ns ? copy_cpu_ns * 100 / copy_ns : 0));
 	decode_ns = copy_ns = slowest_decode_ns = slowest_copy_ns = 0;
+	decode_cpu_ns = copy_cpu_ns = slowest_decode_cpu_ns = slowest_copy_cpu_ns = 0;
 }
 
 #ifdef __SWITCH__
@@ -180,26 +189,31 @@ static void collect(struct decoder *d)
 
 /* A packet as the guest's player has it, or nothing (size 0) when there are
  * no more and what is left inside is wanted. */
-long gx_video_send(long handle, const uint8_t *data, long size, int64_t pts)
+static long send_packet(long handle, const uint8_t *data, long size, int64_t pts)
 {
 	struct decoder *d = decoder_of(handle);
-	uint64_t start = host_now_ns(), took;
+	uint64_t start = host_now_ns(), took, cpu_start = host_thread_cpu_ns(host_thread_self()), cpu;
 	int ret;
 
 	if (!d)
 		return -1;
+	last_packet_ns = start;
+	inside = 1;
 	if (size <= 0) {
 		if (!d->drained) {
 			d->drained = 1;
 			avcodec_send_packet(d->ctx, NULL);
 			collect(d);
 		}
+		inside = 0;
 		return 0;
 	}
 	d->drained = 0;
 	sent++;
-	if (av_new_packet(d->packet, size) < 0)
+	if (av_new_packet(d->packet, size) < 0) {
+		inside = 0;
 		return -1;
+	}
 	memcpy(d->packet->data, data, size);
 	d->packet->pts = pts;
 	d->packet->dts = AV_NOPTS_VALUE;
@@ -211,9 +225,14 @@ long gx_video_send(long handle, const uint8_t *data, long size, int64_t pts)
 	av_packet_unref(d->packet);
 	collect(d);
 	took = host_now_ns() - start;
+	cpu = host_thread_cpu_ns(host_thread_self()) - cpu_start;
 	decode_ns += took;
-	if (took > slowest_decode_ns)
+	decode_cpu_ns += cpu;
+	if (took > slowest_decode_ns) {
 		slowest_decode_ns = took;
+		slowest_decode_cpu_ns = cpu;
+	}
+	inside = 0;
 	if (ret < 0)
 		complain(ret == AVERROR(EAGAIN) ? "the decoder takes no more packets" : "a packet was refused", ret);
 	return ret < 0 && ret != AVERROR(EAGAIN) ? -1 : 0;
@@ -330,16 +349,17 @@ static int prepare_plain(struct decoder *d, const AVFrame *frame)
 
 /* The picture last received, into three planes of the guest's: Y, U and V,
  * the last two at half the size each way. */
-long gx_video_copy(long handle, uint8_t *y, long y_stride, uint8_t *u, long u_stride,
-		   uint8_t *v, long v_stride)
+static long copy_picture(long handle, uint8_t *y, long y_stride, uint8_t *u, long u_stride,
+			 uint8_t *v, long v_stride)
 {
 	struct decoder *d = decoder_of(handle);
 	const AVFrame *frame = d ? d->current : NULL;
-	uint64_t start = host_now_ns(), took;
+	uint64_t start = host_now_ns(), took, cpu_start = host_thread_cpu_ns(host_thread_self()), cpu;
 	int width, height;
 
 	if (!frame)
 		return -1;
+	inside = 2;
 	if (frame->hw_frames_ctx) {
 		/* Out of the decoder's memory first. */
 		int ret;
@@ -349,6 +369,7 @@ long gx_video_copy(long handle, uint8_t *y, long y_stride, uint8_t *u, long u_st
 		ret = av_hwframe_transfer_data(d->plain, frame, 0);
 		if (ret < 0) {
 			complain("a picture could not be taken out of the decoder", ret);
+			inside = 0;
 			return -1;
 		}
 		frame = d->plain;
@@ -369,14 +390,58 @@ long gx_video_copy(long handle, uint8_t *y, long y_stride, uint8_t *u, long u_st
 		}
 	} else {
 		complain("a picture is of a kind that is not handled", AVERROR(ENOSYS));
+		inside = 0;
 		return -1;
 	}
 	took = host_now_ns() - start;
+	cpu = host_thread_cpu_ns(host_thread_self()) - cpu_start;
 	copy_ns += took;
-	if (took > slowest_copy_ns)
+	copy_cpu_ns += cpu;
+	if (took > slowest_copy_ns) {
 		slowest_copy_ns = took;
+		slowest_copy_cpu_ns = cpu;
+	}
+	last_copy_ns = host_now_ns();
+	inside = 0;
 	copied++;
 	return 0;
+}
+
+/* Both at the host's priority while they last: the thread is the guest's
+ * (the browser's Media thread), and at its priority it waited up to 200 ms
+ * for a core in the middle of a copy while the page loaded (run 49). */
+long gx_video_send(long handle, const uint8_t *data, long size, int64_t pts)
+{
+	long ret;
+
+	host_work_begin();
+	ret = send_packet(handle, data, size, pts);
+	host_work_end();
+	return ret;
+}
+
+long gx_video_copy(long handle, uint8_t *y, long y_stride, uint8_t *u, long u_stride,
+		   uint8_t *v, long v_stride)
+{
+	long ret;
+
+	host_work_begin();
+	ret = copy_picture(handle, y, y_stride, u, u_stride, v, v_stride);
+	host_work_end();
+	return ret;
+}
+
+void video_describe(uint64_t now, char *out, size_t room)
+{
+	uint64_t packet = last_packet_ns, copy = last_copy_ns;
+
+	if (!packet)
+		return;
+	/* Read once, and not from the future: they are written by another thread. */
+	snprintf(out, room, " video: packet %lu ms ago, picture out %lu ms ago%s",
+		 (unsigned long)(now > packet ? (now - packet) / 1000000 : 0),
+		 (unsigned long)(copy && now > copy ? (now - copy) / 1000000 : 0),
+		 inside == 1 ? ", decoding now" : inside == 2 ? ", copying now" : "");
 }
 
 static void forget_pictures(struct decoder *d)

@@ -78,6 +78,8 @@ struct tcp_conn {
 	int host_eof, fin_sent, fin_acked, guest_fin, dup_acks;
 	uint64_t timer;                    /* last progress, for retransmission */
 	uint64_t active;                   /* last time anything went either way */
+	uint64_t sent_at, received_at;     /* data to the host, data from it */
+	uint64_t opened_at;
 	uint32_t life;                     /* which of the connections this slot has held */
 };
 
@@ -121,7 +123,16 @@ struct nat {
 	uint16_t ip_id;
 	struct tcp_conn tcp[MAX_TCP];
 	struct udp_flow udp[MAX_UDP];
+	/* For nat_report(), every 10 s: what went through, and what waited. */
+	struct nat_stats {
+		unsigned long rx_bytes, tx_bytes;      /* from the host, to the host */
+		unsigned connects, connect_failed, resets, retransmits, no_slot;
+		unsigned dns_asked, dns_answered, dns_slowest_ms;
+		unsigned slowest_connect_ms;
+	} stats;
 };
+
+static struct nat *the_nat;   /* the one device, for nat_report() */
 
 static uint64_t now_ms(void)
 {
@@ -258,6 +269,7 @@ static void tcp_free(struct tcp_conn *c)
 /* Tells the guest the connection is gone, and forgets it. */
 static void tcp_reset(struct nat *nat, struct tcp_conn *c)
 {
+	nat->stats.resets++;
 	queue_tcp(nat, c->remote, c->rport, c->gport, c->snd_nxt, c->rcv_nxt, TH_RST | TH_ACK,
 		  NULL, 0);
 	tcp_free(c);
@@ -351,6 +363,7 @@ static void tcp_open(struct nat *nat, uint16_t gport, uint32_t remote, uint16_t 
 		/* No room for it now: nothing is answered, and the guest asks
 		 * again in a second, when there may be. Refusing would be an
 		 * error on the page. */
+		nat->stats.no_slot++;
 		if (!c)
 			COMPLAIN("%d connections at once, one more waits\n", MAX_TCP);
 		else
@@ -369,8 +382,10 @@ static void tcp_open(struct nat *nat, uint16_t gport, uint32_t remote, uint16_t 
 	c->rport = rport;
 	c->rcv_nxt = seq + 1;
 	c->guest_window = window;
-	c->timer = c->active = now_ms();
+	c->timer = c->active = c->opened_at = now_ms();
+	c->sent_at = c->received_at = 0;
 	c->life = ++nat->lives;
+	nat->stats.connects++;
 	if (connect(c->fd, (struct sockaddr *)&sa, sizeof(sa)) && errno != EINPROGRESS) {
 		COMPLAIN("cannot connect to %u.%u.%u.%u:%u (error %d)\n", remote >> 24, remote >> 16 & 255,
 			 remote >> 8 & 255, remote & 255, rport, errno);
@@ -458,6 +473,10 @@ static void tcp_input(struct nat *nat, uint32_t remote, const uint8_t *tcp, size
 			 * will send it again. */
 			taken = n > 0 ? n : 0;
 			c->rcv_nxt += taken;
+			if (taken) {
+				c->sent_at = now_ms();
+				nat->stats.tx_bytes += taken;
+			}
 		}
 		if ((flags & TH_FIN) && seq + data_len == c->rcv_nxt && taken == data_len &&
 		    !c->guest_fin) {
@@ -488,8 +507,15 @@ static void tcp_host_event(struct nat *nat, struct tcp_conn *c, int revents)
 			COMPLAIN("connection to %u.%u.%u.%u:%u failed (error %d, events %#x)\n",
 				 c->remote >> 24, c->remote >> 16 & 255, c->remote >> 8 & 255,
 				 c->remote & 255, c->rport, error, revents);
+			nat->stats.connect_failed++;
 			tcp_reset(nat, c);
 			return;
+		}
+		{
+			unsigned took = now_ms() - c->opened_at;
+
+			if (took > nat->stats.slowest_connect_ms)
+				nat->stats.slowest_connect_ms = took;
 		}
 		/* Any initial sequence number will do on a private wire. */
 		c->iss = (uint32_t)now_ms() * 2654435761u + c->gport;
@@ -507,8 +533,9 @@ static void tcp_host_event(struct nat *nat, struct tcp_conn *c, int revents)
 		if (n > 0) {
 			if (!c->buf_len)
 				c->timer = now_ms();
-			c->active = now_ms();
+			c->active = c->received_at = now_ms();
 			c->buf_len += n;
+			nat->stats.rx_bytes += n;
 		} else if (n == 0) {
 			c->host_eof = 1;
 		} else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
@@ -553,14 +580,17 @@ static void tcp_timers(struct nat *nat, uint64_t now)
 		struct tcp_conn *c = &nat->tcp[i];
 
 		if (c->state == T_CONNECTING && now - c->timer > CONNECT_MS) {
+			nat->stats.connect_failed++;
 			tcp_reset(nat, c);
 		} else if (c->state == T_SYNACK && now - c->timer > RETRANSMIT_MS) {
 			c->timer = now;
+			nat->stats.retransmits++;
 			queue_tcp(nat, c->remote, c->rport, c->gport, c->iss, c->rcv_nxt,
 				  TH_SYN | TH_ACK, NULL, 0);
 		} else if (c->state == T_OPEN) {
 			if (c->snd_nxt != c->snd_una && now - c->timer > RETRANSMIT_MS) {
 				c->timer = now;
+				nat->stats.retransmits++;
 				c->snd_nxt = c->snd_una;
 				c->fin_sent = c->fin_acked;
 			}
@@ -628,6 +658,7 @@ static void udp_input(struct nat *nat, uint32_t remote, const uint8_t *udp, size
 			f->asked = 1;
 			f->asked_at = f->first_asked = f->used;
 		}
+		nat->stats.dns_asked++;
 		if (nat->dns2) {
 			sa.sin_addr.s_addr = htonl(nat->dns2);
 			sendto(f->fd, udp + 8, size, MSG_NOSIGNAL, (struct sockaddr *)&sa, sizeof(sa));
@@ -638,6 +669,56 @@ static void udp_input(struct nat *nat, uint32_t remote, const uint8_t *udp, size
 	}
 	sa.sin_addr.s_addr = htonl(remote);
 	sendto(f->fd, udp + 8, get16(udp + 4) - 8, MSG_NOSIGNAL, (struct sockaddr *)&sa, sizeof(sa));
+	nat->stats.tx_bytes += get16(udp + 4) - 8;
+}
+
+/* Every 10 s: what went through the network, and what is waiting. The
+ * longest wait is a connection the guest wrote to that has had nothing back
+ * since: a request without its answer. */
+void nat_report(void)
+{
+	struct nat *nat = the_nat;
+	struct nat_stats st;
+	unsigned open = 0, connecting = 0, waiting = 0, longest_ms = 0;
+	uint32_t longest_remote = 0;
+	uint16_t longest_port = 0;
+	uint64_t now;
+
+	if (!nat)
+		return;
+	pthread_mutex_lock(&nat->lock);
+	now = now_ms();
+	st = nat->stats;
+	memset(&nat->stats, 0, sizeof(nat->stats));
+	for (int i = 0; i < MAX_TCP; i++) {
+		struct tcp_conn *c = &nat->tcp[i];
+
+		if (c->state == T_CONNECTING || c->state == T_SYNACK)
+			connecting++;
+		else if (c->state == T_OPEN)
+			open++;
+		if (c->state == T_OPEN && c->sent_at && c->sent_at > c->received_at) {
+			unsigned ms = now - c->sent_at;
+
+			waiting++;
+			if (ms > longest_ms) {
+				longest_ms = ms;
+				longest_remote = c->remote;
+				longest_port = c->rport;
+			}
+		}
+	}
+	pthread_mutex_unlock(&nat->lock);
+	host_log("gx: net: %lu KB in, %lu KB out; %u connections opened (%u failed, %u reset, %u no room), "
+		 "%u open, %u connecting, %u retransmits; %u names asked, %u answered (%u ms at most); "
+		 "slowest connect %u ms\n",
+		 st.rx_bytes >> 10, st.tx_bytes >> 10, st.connects, st.connect_failed, st.resets, st.no_slot,
+		 open, connecting, st.retransmits, st.dns_asked, st.dns_answered, st.dns_slowest_ms,
+		 st.slowest_connect_ms);
+	if (waiting)
+		host_log("gx: net: %u connections await an answer, the oldest %u ms from %u.%u.%u.%u:%u\n",
+			 waiting, longest_ms, longest_remote >> 24, longest_remote >> 16 & 255,
+			 longest_remote >> 8 & 255, longest_remote & 255, longest_port);
 }
 
 static void udp_host_event(struct nat *nat, struct udp_flow *f)
@@ -665,6 +746,9 @@ static void udp_host_event(struct nat *nat, struct udp_flow *f)
 				if (took > 700)
 					COMPLAIN("a name took %u ms to resolve (asked %d times)\n",
 						 (unsigned)took, f->asked);
+				nat->stats.dns_answered++;
+				if (took > nat->stats.dns_slowest_ms)
+					nat->stats.dns_slowest_ms = took;
 				f->asked = 0;
 			} else if (ntohs(sa.sin_port) == 53) {
 				continue;   /* the other resolver's answer to the same question */
@@ -675,6 +759,7 @@ static void udp_host_event(struct nat *nat, struct udp_flow *f)
 		put16(udp, ntohs(sa.sin_port));
 		put16(udp + 2, f->gport);
 		put16(udp + 4, 8 + n);
+		nat->stats.rx_bytes += n;
 		queue_ip(nat, slot, IPPROTO_UDP, remote, 8 + n);
 		f->used = now_ms();
 	}
@@ -797,6 +882,10 @@ static int nat_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 /* Waits for the host sockets and turns what they bring into frames. */
 static int nat_poll(struct lkl_netdev *nd)
 {
+	static int named;
+
+	if (!named++)
+		host_thread_call_me("network poll");
 	struct nat *nat = (struct nat *)nd;
 	struct pollfd fds[1 + MAX_TCP + MAX_UDP];
 	/* What each entry was when the lock was dropped: it may be gone after,
@@ -970,5 +1059,6 @@ struct lkl_netdev *nat_create(uint32_t dns, uint32_t dns2, uint8_t mac[6])
 	for (int i = 0; i < MAX_UDP; i++)
 		nat->udp[i].fd = -1;
 	memcpy(mac, guest_mac, 6);
+	the_nat = nat;
 	return &nat->dev;
 }

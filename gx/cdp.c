@@ -450,6 +450,7 @@ static void handle_input(const struct cdp_input *in)
 
 static void cdp_thread(void *arg)
 {
+	host_thread_call_me("cdp");
 	char *message = malloc(MESSAGE_MAX);
 	size_t len = 0;
 	int waited = 0;

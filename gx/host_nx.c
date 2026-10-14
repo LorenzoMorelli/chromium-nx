@@ -68,11 +68,14 @@
 	"--disable-gpu-sandbox --in-process-gpu --ozone-platform=wayland " \
 	"--enable-spatial-navigation --remote-debugging-pipe https://www.google.com/"
 /* The kernel's memory holds every file that is not on the root image (its
- * /tmp, a browser's profile and cache) and its network buffers: a browser on
- * a busy site went through 192 MB and the kernel panicked. With a profile
- * on a disk of its own and the page cache dropped when little is free
- * (gsys.c), 400 of 512 MB stayed free while a browser played videos. */
-#define KERNEL_ARGS "mem=384M loglevel=4"
+ * /tmp, a browser's profile and cache), its network buffers, and its copy
+ * of what it read from the disks: the browser's program and libraries, some
+ * 400 MB, which the guest faults in piece by piece. With 384 MB the cache
+ * was full before the browser had loaded, gsys.c dropped it, and every page
+ * of the program was read from the card again and again, each read holding
+ * the kernel (sys67 pread 500-750 ms per 10 s during the first minute of a
+ * video, the stutter of run 42). With 640 MB the program stays cached. */
+#define KERNEL_ARGS "mem=640M loglevel=4"
 /* Left to malloc for stacks (a megabyte a thread, eighty threads), libnx, the
  * GPU driver and the video decoder, whose pictures are here too: with 256 MB a
  * third 1080p video in a row left no stack for a new thread. Less when the
@@ -94,16 +97,71 @@
  * kernel and the display 0x2C). The sound first, then what draws.
  */
 void nx_thread_base_priority(Handle handle, s32 prio);   /* nx_host.c: the boost table */
+void nx_thread_register(Handle handle, s32 base);        /* nx_host.c: a thread made at that priority */
+void nx_thread_forget(Handle handle);                    /* nx_host.c: its handle is about to be closed */
+s32 nx_thread_base_priority_of(Handle handle);
+void nx_thread_working(Handle handle, int working);        /* nx_host.c: the host's work on a guest thread */
+void nx_kernel_owner(char *out, size_t room);              /* nx_host.c: who holds the kernel's processor now */
 void nx_report_holds(void);   /* nx_host.c: who held the kernel's processor */
 #define AUDIO_PRIO 0x2D
-/* The drawing threads were put at 0x31 for a while: on Horizon a thread of
- * a higher priority is never time-sliced against a lower one, and with the
- * compositor and the GPU on it the page's own thread (0x3B) starved: a
- * video that played on a page that stayed white, and stalled when its
- * script could not feed it. They share the guest's priority again; what
- * they needed was the kernel not held (the memory map, the holder's
- * priority), not precedence over the page. */
+/* The drawing threads were put at 0x31 by their names for a while, and a
+ * page once stayed white under a video that played, then stalled: it was
+ * put down to that and they went back to the guest's priority. Run 47 had
+ * the same page half loaded with nothing above the guest's priority, so
+ * that was no proof. Run 48 (disk, kernel and network clean) left the
+ * hitches only while the page loads, with the drawing threads waiting
+ * 10-20 ms for a core each hop (a slice of 10 ms at a time, no precedence
+ * on waking): what a browser's compositor never does on Linux, where the
+ * browser asks for its drawing threads to come first (setpriority, nice
+ * -8 or so) and the kernel obliges. So what the browser asks for is done
+ * here, for those threads only (host_thread_nice()), not by name. */
 #define DRAWING_PRIO GUEST_PRIO
+/* Runs 49-53, with the browser's display-critical threads at 0x31: the
+ * hitches were the same, while a thread of the guest's priority came to wake
+ * up to 170-257 ms late (20 ms in run 48 without) and the kernel's idle
+ * path held its processor up to 165 ms (15 ms without): a thread above the
+ * guest's priority is not time-sliced, and what shares its core waits for
+ * it to block. So the asking is logged and not done, the sound's apart. */
+/* Runs 56-57 overturned that evidence: a slot of the host's priority table
+ * outlived its thread's handle, which Horizon gave to the next thread made,
+ * so from run 31 on any thread of the browser could find itself at 0x2C
+ * for good (nx_thread_register()), and the hand-over of the kernel's
+ * processor put the giver back at the guest's priority before the waking
+ * (cpu_handed_over): runs 49-53 measured those, not the asking. Run 57,
+ * with both mended, every measure clean (kernel held 35 ms at most, a
+ * thread of the guest's priority 57 ms late at most) and the stalls still
+ * 300-560 ms between two pictures while the page loads: each hop of the
+ * drawing waits its slice behind the page's workers, and there are four
+ * or five hops to a picture. So what the browser asks is done again, one
+ * step above the guest's priority, where a thread runs the moment it is
+ * ready but a long task of its (the GPU's) holds only its own core. The
+ * page's thread stays where it is (see below). */
+#define DISPLAY_PRIO 0x3A
+/* Run 55 (the kernel's hand-over mended, its holds down to 19 ms): the
+ * hitches were still there, and at each one the drawing threads were asleep
+ * with the kernel free, while 3-5 of the browser's pool workers (page-load
+ * work) had run 30-100 ms each since the last picture, and a thread of the
+ * guest's priority woke up to 80 ms late: with the three cores full of
+ * runnable threads of the one sliced priority, every hop of the drawing
+ * waits for its slice behind the workers. Putting the workers below the
+ * guest's priority (0x3C) was built and taken out again before a run: a
+ * worker holds the browser's locks (the allocator's among them), and a
+ * thread below the sliced priority gets no core at all while threads of
+ * the guest's priority are ready on all three, so every thread needing
+ * that lock would stand behind one that cannot run, with no inheritance
+ * through the guest's futexes. The cause found instead was in the futexes
+ * themselves (gsys.c: one lock of the host's for all of them, handed over
+ * to threads not yet running). */
+/* Run 49: the browser asks that for its page's thread too (the one that runs
+ * the scripts, tasks of 50-200 ms), and on Horizon a thread above the
+ * guest's priority is not time-sliced: with it on a core, nothing of the
+ * guest's priority ran there until it was done, and the video's thread
+ * (Media, which decodes and copies in video.c) waited 175-217 ms for a
+ * core. Horizon moves a waiting thread to another core only when that core
+ * is idle; it does not take the core of a lower thread elsewhere. So the
+ * page's thread stays at the guest's priority whatever it asks, and the
+ * host's own work on a guest thread (the decode and the copy) runs at
+ * NX_WORK_PRIO 0x30 for as long as it lasts (host_work_begin/end()). */
 
 static Mutex print_lock, mem_lock, screen_lock;
 static FILE *log_file;
@@ -831,33 +889,97 @@ static void know_thread(Handle handle, const char *what)
 	}
 }
 
-/* The guest's threads by name: the priorities above. */
+/* What a thread is known as, for nx_host.c's report of who held the kernel. */
+const char *host_thread_known(uint64_t handle)
+{
+	for (int i = 0; i < known_count && i < MAX_KNOWN; i++)
+		if (known[i].handle == (Handle)handle)
+			return known[i].what;
+	return "unknown";
+}
+
+/* A thread of ours says what it is for (the kernel made some of them). */
+void host_thread_call_me(const char *what)
+{
+	Handle handle = threadGetCurHandle();
+
+	for (int i = 0; i < known_count && i < MAX_KNOWN; i++)
+		if (known[i].handle == handle) {
+			known[i].what = what;
+			return;
+		}
+	know_thread(handle, what);
+}
+
+/* The guest's threads by name: the sound's, the priority above. The
+ * drawing ones are no longer here: the browser names them after it has
+ * asked for their priority, and the name would undo the asking. */
 void host_thread_named(uint64_t thread, const char *name)
 {
-	/* The threads a video goes through, from the demuxer to the screen
-	 * and the sound: the third core is theirs alone (see start_thread()). */
 	static const struct { const char *name; int prio; } named[] = {
 		{ "AudioThread", AUDIO_PRIO }, { "AudioOutputDevi", AUDIO_PRIO },
-		{ "Chrome_InProcGp", DRAWING_PRIO }, { "VizCompositorTh", DRAWING_PRIO },
-		{ "Compositor", DRAWING_PRIO }, { "Media", DRAWING_PRIO },
-		{ "CompositorTileW", DRAWING_PRIO }, { "VideoFrameCompo", DRAWING_PRIO },
+		{ "Chrome_InProcRe", GUEST_PRIO },   /* the page's scripts: see DISPLAY_PRIO */
+		/* Run 59, second play (shaders long compiled): pictures decoded and
+		 * copied on time, the drawing threads all waiting, nothing on the
+		 * screen for 60-95 ms. Between Viz and the page's compositor the
+		 * frame's go-ahead (BeginFrame) travels as a message, dispatched
+		 * on the I/O threads, which the browser does not ask anything for
+		 * and so sat at the guest's priority, a slice at a time among the
+		 * page's workers: a hop of the sliced kind in the middle of a
+		 * chain that was raised above it. */
+		{ "Chrome_IOThread", DISPLAY_PRIO }, { "Chrome_ChildIOT", DISPLAY_PRIO },
 	};
+	static int said;
 
 	for (size_t i = 0; i < sizeof(named) / sizeof(named[0]); i++)
 		if (!strcmp(name, named[i].name)) {
 			nx_thread_base_priority((Handle)thread, named[i].prio);
 			svcSetThreadPriority((Handle)thread, named[i].prio);
-			svcSetThreadCoreMask((Handle)thread, 2, 0x4);
 			return;
 		}
+	/* One the browser asked a priority for before naming it: which. */
+	if (said < 16) {
+		s32 base = nx_thread_base_priority_of((Handle)thread);
+
+		if (base >= 0 && base != GUEST_PRIO && ++said)
+			host_log("gx: priority: %s is the thread at %#x\n", name, base);
+	}
 }
 
 
+
+void host_work_begin(void) { nx_thread_working(threadGetCurHandle(), 1); }
+void host_work_end(void) { nx_thread_working(threadGetCurHandle(), 0); }
 
 void host_thread_drawing(void)
 {
 	nx_thread_base_priority(threadGetCurHandle(), DRAWING_PRIO);
 	svcSetThreadPriority(threadGetCurHandle(), DRAWING_PRIO);
+}
+
+/* What the browser asks for a thread with setpriority(): a nice value, -8
+ * for the threads the picture depends on (its display-critical ones), -10
+ * for the sound, 10 for background work. Below zero is done: above the
+ * page's threads, the sound above those. Not above zero: the guest's
+ * priority is the lowest there is here. The first few are logged, with the
+ * thread's name if it has one yet. */
+void host_thread_nice(uint64_t thread, const char *name, int nice)
+{
+	static int said;
+	s32 prio = nice <= -10 ? AUDIO_PRIO : nice < 0 ? DISPLAY_PRIO : GUEST_PRIO;
+
+	if (name && !strcmp(name, "Chrome_InProcRe"))
+		prio = GUEST_PRIO;   /* see DISPLAY_PRIO */
+	if (nice && said < 40) {   /* the asks for nice 0 (the pool's workers, dozens) say nothing */
+		said++;
+		host_log("gx: priority: %s asks nice %d: %s\n", name && name[0] ? name : "a thread not yet named", nice,
+			 prio == AUDIO_PRIO ? "the sound's" : prio == DISPLAY_PRIO && DISPLAY_PRIO != GUEST_PRIO ? "above the page" :
+			 nice < 0 ? "asked above the page, left as it is" : "left as it is");
+	}
+	if (prio == GUEST_PRIO)
+		return;
+	nx_thread_base_priority((Handle)thread, prio);
+	svcSetThreadPriority((Handle)thread, prio);
 }
 
 /* A thread that asks for real time (the browser does for its sound). */
@@ -886,37 +1008,118 @@ extern char _start[];      /* where gx is loaded: offsets into gx.map */
 static u64 gl_last_swap;   /* defined with the screen, below */
 static u64 audio_last_write;
 static u64 run_started;
-#define HITCH_SAMPLES 6
+#define HITCH_SAMPLES 10
 static struct {
 	u64 at, since_swap;
-	char text[240];
+	char text[480];
 } hitches[HITCH_SAMPLES];
 static int hitch_count;
 static u64 hitch_seen_swap;
 
-static void describe_thread(const char *name, char *out, size_t room)
+/* The threads looked at when a picture is late, and how much each had run
+ * when the last picture went out (noted within 10 ms of it, by the probe
+ * thread): at the hitch, the difference says whether a thread in its own
+ * code was running (busy with something) or waiting for a core. */
+static const char *const drawing[] = { "Chrome_InProcGp", "VizCompositorTh", "Compositor", "Media", "Chrome_InProcRe" };
+#define DRAWING_COUNT (sizeof(drawing) / sizeof(drawing[0]))
+static struct { uint64_t host_id, cpu_ns; } drawing_at_swap[DRAWING_COUNT];
+static u64 drawing_swap_seen;
+/* And of every thread of the guest's, to say at a hitch which ran most. */
+static struct { uint64_t host_id, cpu_ns; } all_at_swap[GX_MAX_THREADS];
+static u64 all_at_swap_tick;
+
+static struct gx_thread *thread_named(const char *name)
 {
 	for (int i = 0; i < GX_MAX_THREADS; i++) {
 		struct gx_thread *t = gx_tp_tab[i].guest_tp != ~0UL ? gx_tp_tab[i].thread : NULL;
-		uint64_t pc, lr, base = 0;
 
-		if (!t || !t->host_id || strcmp(t->name, name))
-			continue;
-		/* Only what the thread's own record says (its system call, if
-		 * in one): reading its registers would pause it, a hitch of
-		 * ours on top of the one looked at. */
-		(void)pc; (void)lr; (void)base;
-		if (t->nr >= 0)
-			snprintf(out, room, " %s:sys%ld", name, (long)t->nr);
-		else
-			snprintf(out, room, " %s:own", name);
-		return;
+		if (t && t->host_id && !strcmp(t->name, name))
+			return t;
 	}
+	return NULL;
+}
+
+static void note_drawing_cpu(void)
+{
+	u64 last = gl_last_swap;
+
+	if (!last || last == drawing_swap_seen)
+		return;
+	drawing_swap_seen = last;
+	for (size_t i = 0; i < DRAWING_COUNT; i++) {
+		struct gx_thread *t = thread_named(drawing[i]);
+
+		drawing_at_swap[i].host_id = t ? t->host_id : 0;
+		drawing_at_swap[i].cpu_ns = t ? host_thread_cpu_ns(t->host_id) : 0;
+	}
+	/* All of them, for describe_busiest(): a system call per thread, so
+	 * not at every picture, every 100 ms at most. */
+	if (armTicksToNs(last - all_at_swap_tick) < 100000000ULL)
+		return;
+	all_at_swap_tick = last;
+	for (int i = 0; i < GX_MAX_THREADS; i++) {
+		struct gx_thread *t = gx_tp_tab[i].guest_tp != ~0UL ? gx_tp_tab[i].thread : NULL;
+
+		all_at_swap[i].host_id = t && t->host_id ? t->host_id : 0;
+		all_at_swap[i].cpu_ns = all_at_swap[i].host_id ? host_thread_cpu_ns(t->host_id) : 0;
+	}
+}
+
+/* The threads that ran most since the last picture, up to five, 2 ms or
+ * more: who had the cores while the picture waited. */
+static void describe_busiest(char *out, size_t room)
+{
+	uint64_t ran[GX_MAX_THREADS];
+	const char *names[GX_MAX_THREADS];
+	size_t used = 0;
+
+	for (int i = 0; i < GX_MAX_THREADS; i++) {
+		struct gx_thread *t = gx_tp_tab[i].guest_tp != ~0UL ? gx_tp_tab[i].thread : NULL;
+
+		ran[i] = t && t->host_id && t->host_id == all_at_swap[i].host_id ?
+			 host_thread_cpu_ns(t->host_id) - all_at_swap[i].cpu_ns : 0;
+		names[i] = t ? t->name : "-";
+	}
+	for (int n = 0; n < 5 && used < room - 1; n++) {
+		int best = -1;
+
+		for (int i = 0; i < GX_MAX_THREADS; i++)
+			if (ran[i] >= 2000000ULL && (best < 0 || ran[i] > ran[best]))
+				best = i;
+		if (best < 0)
+			break;
+		used += snprintf(out + used, room - used, "%s%s/%lu", n ? " " : " busiest:",
+				 names[best][0] ? names[best] : "-",
+				 (unsigned long)(ran[best] / 1000000));
+		ran[best] = 0;
+	}
+}
+
+static void describe_thread(size_t which, char *out, size_t room)
+{
+	const char *name = drawing[which];
+	struct gx_thread *t = thread_named(name);
+	char ran[24] = "/?";
+
+	if (!t)
+		return;
+	/* Only what the thread's own record says (its system call, if in
+	 * one) and its processor time: reading its registers would pause
+	 * it, a hitch of ours on top of the one looked at. */
+	if (drawing_at_swap[which].host_id == t->host_id) {
+		uint64_t cpu = host_thread_cpu_ns(t->host_id);
+
+		snprintf(ran, sizeof(ran), "/%lu", (unsigned long)((cpu - drawing_at_swap[which].cpu_ns) / 1000000));
+	}
+	if (t->nr >= 0)
+		snprintf(out, room, " %s:sys%ld%s", name, (long)t->nr, ran);
+	else
+		snprintf(out, room, " %s:own%s", name, ran);
 }
 
 static void sample_hitch(u64 now)
 {
-	static const char *const drawing[] = { "Chrome_InProcGp", "VizCompositorTh", "Compositor", "Media", "chromium" };
+	int running = 0;
 	u64 last = gl_last_swap ? armTicksToNs(gl_last_swap) : 0;
 	size_t used = 0;
 
@@ -925,24 +1128,59 @@ static void sample_hitch(u64 now)
 	int playing = (audio_last_write && now - armTicksToNs(audio_last_write) < 1000000000ULL) ||
 		      video_frame_interval(now);
 
-	if (!last || !playing || now - last < 60000000ULL ||
-	    last == hitch_seen_swap || hitch_count >= HITCH_SAMPLES)
+	/* Once as the gap passes 60 ms, and again as it passes each of the
+	 * marks below: the first sample shows how a stall begins, the later
+	 * ones what the threads do in the middle of a long one (the stalls
+	 * of run 57 were 300-560 ms, their first samples all at 60-90). */
+	static const u64 marks[] = { 60, 150, 300, 600, 1200 };
+	static unsigned stage;
+
+	if (!last || !playing || hitch_count >= HITCH_SAMPLES)
 		return;
-	hitch_seen_swap = last;
+	if (last != hitch_seen_swap) {
+		hitch_seen_swap = last;
+		stage = 0;
+	}
+	if (stage >= sizeof(marks) / sizeof(marks[0]) || now - last < marks[stage] * 1000000ULL)
+		return;
+	stage++;
 	hitches[hitch_count].at = now - armTicksToNs(run_started);
 	hitches[hitch_count].since_swap = now - last;
 	hitches[hitch_count].text[0] = 0;
-	for (size_t i = 0; i < sizeof(drawing) / sizeof(drawing[0]) && used < sizeof(hitches[0].text) - 1; i++) {
-		describe_thread(drawing[i], hitches[hitch_count].text + used, sizeof(hitches[0].text) - used);
+	for (size_t i = 0; i < DRAWING_COUNT && used < sizeof(hitches[0].text) - 1; i++) {
+		describe_thread(i, hitches[hitch_count].text + used, sizeof(hitches[0].text) - used);
 		used = strlen(hitches[hitch_count].text);
 	}
+	/* How many of the guest's threads are in their own code, running or
+	 * waiting for a core: more than three and the drawing threads wait
+	 * their turn, a slice at a time. And what the video's own path says. */
+	for (int i = 0; i < GX_MAX_THREADS; i++) {
+		struct gx_thread *t = gx_tp_tab[i].guest_tp != ~0UL ? gx_tp_tab[i].thread : NULL;
+
+		if (t && t->host_id && t->nr < 0)
+			running++;
+	}
+	if (used < sizeof(hitches[0].text) - 1) {
+		snprintf(hitches[hitch_count].text + used, sizeof(hitches[0].text) - used, " running:%d", running);
+		used = strlen(hitches[hitch_count].text);
+	}
+	if (used < sizeof(hitches[0].text) - 1) {
+		describe_busiest(hitches[hitch_count].text + used, sizeof(hitches[0].text) - used);
+		used = strlen(hitches[hitch_count].text);
+	}
+	if (used < sizeof(hitches[0].text) - 1) {
+		nx_kernel_owner(hitches[hitch_count].text + used, sizeof(hitches[0].text) - used);
+		used = strlen(hitches[hitch_count].text);
+	}
+	if (used < sizeof(hitches[0].text) - 1)
+		video_describe(now, hitches[hitch_count].text + used, sizeof(hitches[0].text) - used);
 	hitch_count++;
 }
 
 static void hitch_report(void)
 {
 	for (int i = 0; i < hitch_count; i++)
-		host_log("gx: hitch at %lu.%lu s, %lu ms after the last picture:%s\n",
+		host_log("gx: hitch at %lu.%lu s, %lu ms after the last picture, ms run since it after the slash:%s\n",
 			 (unsigned long)(hitches[i].at / 1000000000), (unsigned long)(hitches[i].at / 100000000 % 10),
 			 (unsigned long)(hitches[i].since_swap / 1000000), hitches[i].text);
 	hitch_count = 0;
@@ -978,6 +1216,7 @@ static void latency_probe(void *arg)
 			oversleep_worst_ns = late;
 		oversleep_sum_ns += late;
 		oversleeps++;
+		note_drawing_cpu();
 		sample_hitch(host_now_ns());
 	}
 }
@@ -1012,7 +1251,11 @@ static void forget_thread(Handle handle)
 	for (int i = 0; i < known_count && i < MAX_KNOWN; i++)
 		if (known[i].handle == handle)
 			known[i].handle = 0;
+	nx_thread_forget(handle);
 }
+
+/* For nx_host.c, when it closes a thread of the kernel's. */
+void host_thread_forget(Handle handle) { forget_thread(handle); }
 
 static void thread_start(void *p)
 {
@@ -1038,15 +1281,16 @@ static int start_thread(void (*fn)(void *), void *arg, size_t stack)
 		 * tied to one core waits for the others tied to it, a time slice
 		 * at a time, while the other cores sit idle (Chromium ran at 28
 		 * frames a second with no thread above 40% of a processor). */
-		/* On the first two cores: the third is the video's (the threads
-		 * named in host_thread_named() go there), out of the reach of a
-		 * page's script, which at the same priority would have them
-		 * wait a slice at a time at every step of a picture. */
-		svcSetThreadCoreMask(s->thread.handle, core % 2, 0x3);
+		/* A core of their own for the video's threads was tried (run
+		 * 42): no change, they were waiting for the kernel, not a core. */
+		svcSetThreadCoreMask(s->thread.handle, core, 0x7);
 		know_thread(s->thread.handle, "ours");
+		nx_thread_register(s->thread.handle, GUEST_PRIO);
 		rc = threadStart(&s->thread);
-		if (R_FAILED(rc))
+		if (R_FAILED(rc)) {
+			forget_thread(s->thread.handle);
 			threadClose(&s->thread);
+		}
 	}
 	if (R_FAILED(rc)) {
 		host_log("gx: cannot start a thread (%#x), with %d of them\n", rc, count_threads());
@@ -1162,6 +1406,39 @@ void host_random(void *buf, size_t len) { randomGet(buf, len); }
 
 uint64_t host_now_ns(void) { return armTicksToNs(armGetSystemTick()); }
 
+/* Horizon's address arbiter is a futex: the kernel keeps the sleepers by
+ * address and compares the word under them atomically with the sleeping. */
+long host_futex_wait(uint32_t *addr, uint32_t val, int64_t ns)
+{
+	static int said;
+	Result rc = svcWaitForAddress(addr, ArbitrationType_WaitIfEqual, (s64)(int32_t)val, ns < 0 ? -1 : ns);
+
+	if (R_SUCCEEDED(rc))
+		return 0;
+	if (rc == KERNELRESULT(InvalidState))
+		return -GX_EAGAIN;
+	if (rc == KERNELRESULT(TimedOut))
+		return -GX_ETIMEDOUT;
+	if (said < 4 && ++said)
+		host_log("gx: futex: the wait on %p was refused: %#x\n", addr, rc);
+	return -GX_EINTR;
+}
+
+long host_futex_wake(uint32_t *addr, int n)
+{
+	static int said;
+	Result rc;
+
+	if (n <= 0)
+		return 0;
+	rc = svcSignalToAddress(addr, SignalType_Signal, 0, n == 0x7fffffff ? -1 : n);
+	if (R_FAILED(rc) && said < 4 && ++said)
+		host_log("gx: futex: the wake on %p was refused: %#x\n", addr, rc);
+	/* How many woke up the kernel does not say; nothing of the guest's
+	 * (glibc, the browser's own locks) reads it. */
+	return 0;
+}
+
 uint64_t host_hwcap(int which)
 {
 	/* The Cortex-A57 of the Switch: fp, asimd, aes, pmull, sha1, sha2, crc32. */
@@ -1190,6 +1467,36 @@ static EGLDisplay gl_get_platform_display(EGLenum platform, void *native, const 
 static EGLSurface window_surface = EGL_NO_SURFACE;
 
 static volatile unsigned gl_swaps;
+
+/* The time the browser's GPU thread spends having shaders compiled and
+ * programs linked (Mesa's compiler, at 1 GHz): run 58's hitches in the
+ * first seconds of a video had that thread busy 50-140 ms at a time. */
+static u64 gl_compile_ns, gl_compile_longest_ns;
+static unsigned gl_compiles, gl_links;
+
+static void gl_compile_shader(GLuint shader)
+{
+	u64 started = armGetSystemTick(), took;
+
+	glCompileShader(shader);
+	took = armTicksToNs(armGetSystemTick() - started);
+	gl_compile_ns += took;
+	gl_compiles++;
+	if (took > gl_compile_longest_ns)
+		gl_compile_longest_ns = took;
+}
+
+static void gl_link_program(GLuint program)
+{
+	u64 started = armGetSystemTick(), took;
+
+	glLinkProgram(program);
+	took = armTicksToNs(armGetSystemTick() - started);
+	gl_compile_ns += took;
+	gl_links++;
+	if (took > gl_compile_longest_ns)
+		gl_compile_longest_ns = took;
+}
 
 /* A function of the EGL and GLES linked in, the real one, by its name. */
 static void *gl_raw(const char *name)
@@ -1597,6 +1904,8 @@ void *host_symbol(const char *name)
 		{ "eglMakeCurrent", gl_make_current },
 		{ "glDebugMessageCallback", gl_debug_message_callback },
 		{ "glDebugMessageCallbackKHR", gl_debug_message_callback },
+		{ "glCompileShader", gl_compile_shader },
+		{ "glLinkProgram", gl_link_program },
 	};
 
 	if (!strcmp(name, "gx_audio_open"))
@@ -1733,10 +2042,41 @@ static void report_address(const char *label, uint64_t addr)
 /* Called by the exception entry (nx/exception.S) for memory that refused a
  * jump or an access, on the stack of the thread it happened to: returns
  * whether the thread is to try again. */
-int gx_nx_fault(u64 addr, int exec)
+int gx_nx_fault(u64 addr, int exec, u32 esr)
 {
-	static int said;
+	static int said, retried;
+	static u64 last_addr;
+	static int same;
 	int fixed = gmem_fault(addr, exec);
+
+	if (!fixed) {
+		/* Not turned around: another thread may have done it between
+		 * the fault and here (run 48: a jump refused into a page that
+		 * was executable by the time it was reported). If the kernel
+		 * allows the access now, the thread tries again rather than
+		 * dies; not for ever at one address, should the fault not be
+		 * about the protection. */
+		MemoryInfo info = { 0 };
+		u32 page_info;
+
+		if (addr == last_addr)
+			same++;
+		else
+			same = 0;
+		last_addr = addr;
+		/* Only a fault about the permission (status 0b0011xx): one about
+		 * the alignment or the address itself would come back the same,
+		 * for ever, with the counters above shared among threads. */
+		if ((esr & 0x3c) == 0x0c && same < 16 && R_SUCCEEDED(svcQueryMemory(&info, &page_info, addr)) &&
+		    (info.perm & (exec ? Perm_X : Perm_W))) {
+			if (retried < 4 && __atomic_fetch_add(&retried, 1, __ATOMIC_SEQ_CST) < 4) {
+				host_log("gx: compiled code: %s at %#lx was refused, and is allowed now: tried again\n",
+					 exec ? "a jump" : "a write", (unsigned long)addr);
+				sync_log();
+			}
+			fixed = 1;
+		}
+	}
 
 	/* The first ones, to tell in the log how far this got. */
 	if (fixed && said < 4 && __atomic_fetch_add(&said, 1, __ATOMIC_SEQ_CST) < 4) {
@@ -1770,7 +2110,8 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
 		host_log("  gx is loaded at %p\n", _start);
 		report_address("pc ", ctx->pc.x);
 		report_address("lr ", ctx->lr.x);
-		host_log("  far %#lx\n  sp  %#lx\n", (unsigned long)ctx->far.x, (unsigned long)ctx->sp.x);
+		host_log("  far %#lx\n  sp  %#lx\n  esr %#x (class %#x)\n", (unsigned long)ctx->far.x, (unsigned long)ctx->sp.x,
+			 ctx->esr, ctx->esr >> 26);
 		{
 			/* What the guest's memory and the kernel each say of the
 			 * page: a fault in memory that is writable and executable
@@ -1782,6 +2123,20 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
 			host_log("  page state %#x; for the kernel, type %#x, permission %#x, %#lx+%#lx\n",
 				 gmem_page_state(ctx->far.x), info.type, info.perm,
 				 (unsigned long)info.addr, (unsigned long)info.size);
+			if (gmem_page_state(ctx->far.x) >= 0)
+				host_log("  the host's flags for the page %#x (80 mapped, 40 data, 1-4 none/r/rw/rx)\n",
+					 flags_at(page_of((void *)ctx->far.x)));
+		}
+		{
+			/* What gmem_fault() said of it, if it was asked. */
+			int state = 0, exec = 0;
+			const char *why = gmem_fault_refused(ctx->far.x, &state, &exec);
+
+			if (why)
+				host_log("  the %s was not turned around: %s (page state %#x at the time)\n",
+					 exec ? "jump" : "access", why, state);
+			else
+				host_log("  gmem_fault() was not asked about this address\n");
 		}
 		{
 			/* The guest's memory around: what it asked of each page of
@@ -1820,9 +2175,573 @@ struct image {
 	FILE *file;
 	Mutex lock;
 	int written;       /* since it was last committed to the card */
+	const char *name;
+	/* Time on the card since the last report, by kind of request: a
+	 * request is served in the context of the kernel's thread that made
+	 * it, the kernel's processor held meanwhile. */
+	struct image_count { unsigned n; u64 ns, longest, bytes; } reads, writes, flushes;
 };
 
 static struct image root_image, profile_image;
+
+static void image_counted(struct image_count *c, u64 started, size_t bytes)
+{
+	u64 took = armTicksToNs(armGetSystemTick() - started);
+
+	c->n++;
+	c->ns += took;
+	c->bytes += bytes;
+	if (took > c->longest)
+		c->longest = took;
+}
+
+static void image_report_one(struct image *image, char *text, size_t size)
+{
+	struct { const char *what; struct image_count *c; } kinds[] = {
+		{ "reads", &image->reads }, { "writes", &image->writes }, { "flushes", &image->flushes },
+	};
+	size_t used = strlen(text);
+
+	for (int i = 0; i < 3 && used < size; i++) {
+		struct image_count *c = kinds[i].c;
+
+		if (!c->n)
+			continue;
+		used += snprintf(text + used, size - used, " %u %s %lu KB in %lu ms (%lu at most),",
+				 c->n, kinds[i].what, (unsigned long)(c->bytes >> 10),
+				 (unsigned long)(c->ns / 1000000), (unsigned long)(c->longest / 1000000));
+		memset(c, 0, sizeof(*c));
+	}
+}
+
+/*
+ * The profile's disk, in memory as it is used. Through the first minute of a
+ * video Chromium reads and writes its profile (its caches, its databases and
+ * their journals), and each read or write of the card was done by the
+ * kernel's thread that asked for it, the kernel's one processor held
+ * meanwhile: 600-900 ms per 10 s, 30 ms at a time (run 44), the stutter.
+ * Here a request is served from memory, in pieces of 64 KB loaded from the
+ * card the first time they are touched. What is written is kept and put on
+ * the card by a thread of its own, in the order it was written (the
+ * journal's blocks before the blocks they describe), and a flush is answered
+ * at once: the card is a moment behind what the kernel takes to be on it,
+ * and is brought up to date before the process ends.
+ */
+#define PIECE (64UL << 10)
+#define PIECES_HEADROOM ((32UL << 20) / PIECE)   /* kept beyond what is in use */
+#define PIECES_KEPT_LEAST ((96UL << 20) / PIECE)
+
+struct piece {
+	uint8_t *data;
+	uint8_t dirty, queued;
+	uint32_t queued_epoch;   /* the flushes seen when its entry was queued */
+	unsigned queue_pos;      /* that entry */
+};
+/* An entry of the write queue: a piece, or a copy of what it held when a
+ * flush came between its queuing and a rewrite (see the write path). */
+struct queued { unsigned i; uint8_t *snapshot; };
+
+static struct {
+	struct image *image;
+	off_t size;
+	struct piece *pieces;
+	unsigned count, loaded, dirty, kept;
+	uint8_t *arena;            /* kept pieces, made before the pool is */
+	uint8_t **free;            /* a stack of free pieces of the arena */
+	unsigned free_count;
+	struct queued *queue;      /* the dirty pieces in order: a ring of qsize */
+	unsigned qsize, head, tail, hand;
+	/* The flushes answered so far: a FLUSH is answered at once, so the
+	 * card gets the writes in the order they were queued, and that order
+	 * has to hold across a flush. A rewrite of a piece queued before the
+	 * last flush (the journal's commit record, in the piece of its
+	 * descriptor) would otherwise reach the card ahead of the blocks the
+	 * flush was meant to put before it: its entry keeps a copy of what
+	 * the piece held, and the rewrite queues the piece again. */
+	uint32_t epoch;
+	unsigned snapshots, snapshots_made;
+	/* The pieces with blocks in use, by the filesystem's own bitmaps: the
+	 * writer thread reads them in ahead of the browser (run 45: what the
+	 * browser read for the first time still came from the card, in the
+	 * kernel's context, 25-33 ms at a time). */
+	uint8_t *wanted;
+	unsigned wanted_count, next_wanted, ahead;
+	u64 ahead_started;
+	Mutex lock;
+	CondVar more, done;
+	int running, idle, overflow;
+	struct image_count loads, stores, reads, writes, flushes;
+} pcache;
+
+static uint32_t le32_at(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint32_t le16_at(const uint8_t *p) { return p[0] | p[1] << 8; }
+
+/* The pieces that hold blocks in use, from the block bitmaps of the ext4
+ * filesystem on the image: how many, and which (pcache.wanted). A bitmap
+ * that could not be read marks nothing: a piece not marked is only read
+ * when asked for. */
+static unsigned profile_pieces_in_use(struct image *image)
+{
+	uint8_t sb[1024], *gdt, *bitmap;
+	uint32_t block_size, per_group, first_data, blocks, groups, desc_size;
+	unsigned marked = 0;
+	int is64;
+
+	if (fseeko(image->file, 1024, SEEK_SET) || fread(sb, 1, sizeof(sb), image->file) != sizeof(sb) ||
+	    le16_at(sb + 56) != 0xEF53)
+		return 0;
+	block_size = 1024u << le32_at(sb + 24);
+	per_group = le32_at(sb + 32);
+	first_data = le32_at(sb + 20);
+	blocks = le32_at(sb + 4);
+	is64 = le32_at(sb + 96) & 0x80;
+	desc_size = is64 ? le16_at(sb + 254) : 32;
+	if (desc_size < 32 || !per_group || block_size > (1u << 16) || blocks <= first_data)
+		return 0;
+	groups = (blocks - first_data + per_group - 1) / per_group;
+	gdt = malloc((size_t)groups * desc_size);
+	bitmap = malloc(block_size);
+	if (gdt && bitmap && !fseeko(image->file, (off_t)(first_data + 1) * block_size, SEEK_SET) &&
+	    fread(gdt, 1, (size_t)groups * desc_size, image->file) == (size_t)groups * desc_size)
+		for (uint32_t g = 0; g < groups; g++) {
+			const uint8_t *desc = gdt + (size_t)g * desc_size;
+			u64 at = le32_at(desc);
+			uint32_t bits = blocks - first_data - g * per_group;
+
+			if (le16_at(desc + 0x12) & 2)   /* EXT4_BG_BLOCK_UNINIT: nothing of it in use */
+				continue;
+			if (is64 && desc_size >= 64)
+				at |= (u64)le32_at(desc + 0x20) << 32;
+			if (bits > per_group)
+				bits = per_group;
+			if (fseeko(image->file, (off_t)(at * block_size), SEEK_SET) ||
+			    fread(bitmap, 1, block_size, image->file) != block_size)
+				break;
+			for (uint32_t i = 0; i < bits; i++)
+				if (bitmap[i / 8] & (1 << (i % 8))) {
+					u64 piece = ((u64)(first_data + g * per_group + i) * block_size) / PIECE;
+
+					if (piece < pcache.count && !pcache.wanted[piece]) {
+						pcache.wanted[piece] = 1;
+						marked++;
+					}
+				}
+		}
+	free(gdt);
+	free(bitmap);
+	return marked;
+}
+
+static unsigned piece_len(unsigned i)
+{
+	off_t at = (off_t)i * PIECE;
+
+	return at + (off_t)PIECE <= pcache.size ? PIECE : (unsigned)(pcache.size - at);
+}
+
+/* A piece's memory: a free one of the arena, a clean one let go, malloc. */
+static uint8_t *piece_memory(int may_wait)
+{
+	if (pcache.free_count)
+		return pcache.free[--pcache.free_count];
+	for (unsigned n = 0; n < pcache.count; n++) {
+		struct piece *p = &pcache.pieces[pcache.hand];
+
+		pcache.hand = (pcache.hand + 1) % pcache.count;
+		if (p->data && !p->dirty) {
+			uint8_t *data = p->data;
+
+			p->data = NULL;
+			pcache.loaded--;
+			return data;
+		}
+	}
+	/* Every piece in memory is dirty: the card is slower than the writes
+	 * come. The writer thread is waited for, a while, rather than taking
+	 * memory without end (the heap is what the browser's stacks and the
+	 * decoder live on); the kernel's request waits with it, which is the
+	 * price of a burst the card cannot keep up with. */
+	for (int tries = 0; may_wait && tries < 20 && pcache.dirty; tries++) {
+		condvarWaitTimeout(&pcache.done, &pcache.lock, 50000000ULL);
+		for (unsigned n = 0; n < pcache.count; n++) {
+			struct piece *p = &pcache.pieces[pcache.hand];
+
+			pcache.hand = (pcache.hand + 1) % pcache.count;
+			if (p->data && !p->dirty) {
+				uint8_t *data = p->data;
+
+				p->data = NULL;
+				pcache.loaded--;
+				return data;
+			}
+		}
+	}
+	pcache.overflow++;
+	return malloc(PIECE);
+}
+
+/* The piece, loaded from the card unless it is about to be written whole.
+ * With pcache.lock held: a load takes the card's time, and the writer thread
+ * waits meanwhile, which is what it is for. */
+static struct piece *piece_get(unsigned i, int whole_write)
+{
+	struct piece *p = &pcache.pieces[i];
+
+	if (p->data)
+		return p;
+	p->data = piece_memory(1);
+	if (!p->data)
+		return NULL;
+	pcache.loaded++;
+	if (!whole_write) {
+		struct image *image = pcache.image;
+		u64 started = armGetSystemTick();
+		unsigned len = piece_len(i);
+		size_t done = 0;
+
+		mutexLock(&image->lock);
+		if (!fseeko(image->file, (off_t)i * PIECE, SEEK_SET))
+			done = fread(p->data, 1, len, image->file);
+		mutexUnlock(&image->lock);
+		image_counted(&pcache.loads, started, len);
+		if (done != len) {
+			host_log("gx: the profile's disk could not be read at %lu KB\n",
+				 (unsigned long)((u64)i * PIECE >> 10));
+			if (pcache.free_count <= pcache.kept)
+				pcache.free[pcache.free_count++] = p->data;
+			else
+				free(p->data);
+			p->data = NULL;
+			pcache.loaded--;
+			return NULL;
+		}
+	}
+	return p;
+}
+
+static int cached_request(struct lkl_blk_req *req)
+{
+	int status = LKL_DEV_BLK_STATUS_OK;
+	u64 off = req->sector * 512, started = armGetSystemTick();
+	size_t bytes = 0;
+
+	if (req->type == LKL_DEV_BLK_TYPE_FLUSH || req->type == LKL_DEV_BLK_TYPE_FLUSH_OUT) {
+		mutexLock(&pcache.lock);
+		pcache.flushes.n++;
+		pcache.epoch++;
+		mutexUnlock(&pcache.lock);
+		return status;
+	}
+	if (req->type != LKL_DEV_BLK_TYPE_READ && req->type != LKL_DEV_BLK_TYPE_WRITE)
+		return LKL_DEV_BLK_STATUS_UNSUP;
+	mutexLock(&pcache.lock);
+	for (int v = 0; v < req->count && status == LKL_DEV_BLK_STATUS_OK; v++) {
+		uint8_t *buf = req->buf[v].iov_base;
+		size_t len = req->buf[v].iov_len;
+
+		while (len) {
+			unsigned i = off / PIECE, in = off % PIECE;
+			size_t n = len < PIECE - in ? len : PIECE - in;
+			struct piece *p;
+
+			if (i >= pcache.count || (off_t)(off + n) > pcache.size) {
+				status = LKL_DEV_BLK_STATUS_IOERR;
+				break;
+			}
+			p = piece_get(i, req->type == LKL_DEV_BLK_TYPE_WRITE && !in && n == piece_len(i));
+			if (!p) {
+				status = LKL_DEV_BLK_STATUS_IOERR;
+				break;
+			}
+			if (req->type == LKL_DEV_BLK_TYPE_READ) {
+				memcpy(buf, p->data + in, n);
+			} else {
+				if (p->queued && p->queued_epoch != pcache.epoch) {
+					/* Queued before a flush, rewritten after it: the
+					 * card gets what it held first (pcache.epoch). */
+					uint8_t *copy = malloc(piece_len(i));
+
+					if (copy) {
+						memcpy(copy, p->data, piece_len(i));
+						pcache.queue[p->queue_pos].snapshot = copy;
+						pcache.snapshots++;
+						pcache.snapshots_made++;
+						p->queued = 0;   /* a fresh entry follows */
+					}
+				}
+				memcpy(p->data + in, buf, n);
+				if (!p->queued) {
+					/* Room in the ring: the writer makes it, an entry
+					 * at a time, and says so (done). */
+					while ((pcache.tail + 1) % pcache.qsize == pcache.head)
+						condvarWait(&pcache.done, &pcache.lock);
+					pcache.queue[pcache.tail].i = i;
+					pcache.queue[pcache.tail].snapshot = NULL;
+					p->queue_pos = pcache.tail;
+					p->queued_epoch = pcache.epoch;
+					pcache.tail = (pcache.tail + 1) % pcache.qsize;
+					p->queued = 1;
+					pcache.dirty++;
+					condvarWakeOne(&pcache.more);
+				}
+				p->dirty = 1;
+			}
+			off += n;
+			buf += n;
+			len -= n;
+			bytes += n;
+		}
+	}
+	image_counted(req->type == LKL_DEV_BLK_TYPE_READ ? &pcache.reads : &pcache.writes, started, bytes);
+	mutexUnlock(&pcache.lock);
+	return status;
+}
+
+/* The writer: the dirty pieces to the card, oldest first, and when there are
+ * none for a second, the card's own buffers flushed. */
+static void profile_writer(void *arg)
+{
+	host_thread_call_me("profile writer");
+	static uint8_t bounce[PIECE];
+	struct image *image = pcache.image;
+
+	for (;;) {
+		unsigned i, len;
+		u64 started;
+
+		mutexLock(&pcache.lock);
+		while (pcache.head == pcache.tail && pcache.running) {
+			pcache.idle = 1;
+			condvarWakeAll(&pcache.done);
+			if (pcache.next_wanted < pcache.count) {
+				/* Nothing to write: a piece in use read ahead. Off
+				 * the lock while the card is read: the kernel's
+				 * requests must not wait for it. */
+				unsigned i = pcache.next_wanted++;
+				size_t done = 0;
+
+				if (!pcache.wanted[i] || pcache.pieces[i].data)
+					continue;
+				len = piece_len(i);
+				mutexUnlock(&pcache.lock);
+				mutexLock(&image->lock);
+				if (!fseeko(image->file, (off_t)i * PIECE, SEEK_SET))
+					done = fread(bounce, 1, len, image->file);
+				mutexUnlock(&image->lock);
+				mutexLock(&pcache.lock);
+				if (done == len && !pcache.pieces[i].data) {
+					uint8_t *data = piece_memory(0);   /* the writer itself: it cannot wait for itself */
+
+					if (data) {
+						memcpy(data, bounce, len);
+						pcache.pieces[i].data = data;
+						pcache.loaded++;
+						pcache.ahead++;
+					}
+				}
+				if (pcache.next_wanted == pcache.count) {
+					unsigned ahead = pcache.ahead;
+					u64 took = armTicksToNs(armGetSystemTick() - pcache.ahead_started);
+
+					mutexUnlock(&pcache.lock);
+					host_log("gx: the profile's disk is in memory: %u MB read ahead in %lu.%lu s\n",
+						 (unsigned)((u64)ahead * PIECE >> 20), (unsigned long)(took / 1000000000),
+						 (unsigned long)(took / 100000000 % 10));
+					mutexLock(&pcache.lock);
+				}
+				continue;
+			}
+			if (R_FAILED(condvarWaitTimeout(&pcache.more, &pcache.lock, 1000000000ULL)) &&
+			    pcache.head == pcache.tail && image->written) {
+				/* A second with nothing to write: to the card for good. */
+				mutexUnlock(&pcache.lock);
+				mutexLock(&image->lock);
+				started = armGetSystemTick();
+				fflush(image->file);
+				fsync(fileno(image->file));
+				image->written = 0;
+				image_counted(&image->flushes, started, 0);
+				mutexUnlock(&image->lock);
+				mutexLock(&pcache.lock);
+			}
+		}
+		if (pcache.head == pcache.tail) {
+			mutexUnlock(&pcache.lock);
+			break;
+		}
+		pcache.idle = 0;
+		i = pcache.queue[pcache.head].i;
+		len = piece_len(i);
+		if (pcache.queue[pcache.head].snapshot) {
+			/* What the piece held before a later rewrite: the piece
+			 * itself has a newer entry further on. */
+			memcpy(bounce, pcache.queue[pcache.head].snapshot, len);
+			free(pcache.queue[pcache.head].snapshot);
+			pcache.queue[pcache.head].snapshot = NULL;
+			pcache.snapshots--;
+		} else {
+			memcpy(bounce, pcache.pieces[i].data, len);
+			pcache.pieces[i].dirty = 0;
+			pcache.pieces[i].queued = 0;
+		}
+		pcache.head = (pcache.head + 1) % pcache.qsize;
+		pcache.dirty--;
+		condvarWakeAll(&pcache.done);   /* a clean piece, for piece_memory(), room in the ring */
+		mutexUnlock(&pcache.lock);
+
+		mutexLock(&image->lock);
+		started = armGetSystemTick();
+		if (fseeko(image->file, (off_t)i * PIECE, SEEK_SET) ||
+		    fwrite(bounce, 1, len, image->file) != len)
+			host_log("gx: the profile's disk could not be written at %lu KB\n",
+				 (unsigned long)((u64)i * PIECE >> 10));
+		image->written = 1;
+		image_counted(&pcache.stores, started, len);
+		mutexUnlock(&image->lock);
+	}
+}
+
+static int profile_cache_init(struct image *image)
+{
+	mutexLock(&image->lock);
+	fseeko(image->file, 0, SEEK_END);
+	pcache.size = ftello(image->file);
+	mutexUnlock(&image->lock);
+	pcache.image = image;
+	pcache.count = (pcache.size + PIECE - 1) / PIECE;
+	pcache.pieces = calloc(pcache.count, sizeof(*pcache.pieces));
+	pcache.qsize = pcache.count * 4;   /* entries: pieces, and copies across flushes */
+	pcache.queue = calloc(pcache.qsize, sizeof(*pcache.queue));
+	pcache.wanted = calloc(pcache.count, 1);
+	if (pcache.count && pcache.pieces && pcache.queue && pcache.wanted) {
+		mutexLock(&image->lock);
+		pcache.wanted_count = profile_pieces_in_use(image);
+		mutexUnlock(&image->lock);
+	}
+	/* Room for what is in use and some more; all of it for a small image. */
+	pcache.kept = pcache.wanted_count + PIECES_HEADROOM;
+	if (pcache.kept < PIECES_KEPT_LEAST)
+		pcache.kept = PIECES_KEPT_LEAST;
+	if (pcache.kept > pcache.count)
+		pcache.kept = pcache.count;
+	pcache.free = calloc(pcache.kept + 1, sizeof(*pcache.free));
+	pcache.arena = memalign(GX_PAGE, (size_t)pcache.kept * PIECE);
+	if (!pcache.count || !pcache.pieces || !pcache.queue || !pcache.wanted || !pcache.free || !pcache.arena) {
+		host_log("gx: no memory for the profile's disk: it is read and written on the card\n");
+		pcache.count = 0;
+		return -1;
+	}
+	for (unsigned i = 0; i < pcache.kept; i++)
+		pcache.free[pcache.free_count++] = pcache.arena + (size_t)i * PIECE;
+	if (!pcache.wanted_count)
+		pcache.next_wanted = pcache.count;   /* nothing known to read ahead */
+	pcache.ahead_started = armGetSystemTick();
+	mutexInit(&pcache.lock);
+	condvarInit(&pcache.more);
+	condvarInit(&pcache.done);
+	pcache.running = 1;
+	pcache.idle = 1;
+	if (start_thread(profile_writer, NULL, 256UL << 10)) {
+		host_log("gx: no thread for the profile's disk: it is read and written on the card\n");
+		pcache.running = 0;
+		pcache.count = 0;
+		return -1;
+	}
+	host_log("gx: the profile's disk: %u of %u MB in use, served from memory (%u MB kept), read ahead and written behind\n",
+		 (unsigned)((u64)pcache.wanted_count * PIECE >> 20), (unsigned)(pcache.size >> 20),
+		 (unsigned)((u64)pcache.kept * PIECE >> 20));
+	return 0;
+}
+
+/* Before the process ends: everything written is on the card. */
+static void profile_cache_drain(unsigned ms)
+{
+	if (!pcache.count)
+		return;
+	mutexLock(&pcache.lock);
+	while ((pcache.head != pcache.tail || !pcache.idle) && ms) {
+		condvarWaitTimeout(&pcache.done, &pcache.lock, 10000000ULL);
+		ms = ms > 10 ? ms - 10 : 0;
+	}
+	host_log("gx: the profile's disk: %u pieces still to write\n", pcache.dirty);
+	mutexUnlock(&pcache.lock);
+}
+
+static void profile_cache_report(void)
+{
+	char text[240];
+	size_t used;
+
+	if (!pcache.count)
+		return;
+	mutexLock(&pcache.lock);
+	used = snprintf(text, sizeof(text), "gx: disk: profile: %u reads %lu KB, %u writes %lu KB, %u flushes from memory; %u MB in memory;",
+			pcache.reads.n, (unsigned long)(pcache.reads.bytes >> 10), pcache.writes.n,
+			(unsigned long)(pcache.writes.bytes >> 10), pcache.flushes.n,
+			(unsigned)((u64)pcache.loaded * PIECE >> 20));
+	memset(&pcache.reads, 0, sizeof(pcache.reads));
+	memset(&pcache.writes, 0, sizeof(pcache.writes));
+	memset(&pcache.flushes, 0, sizeof(pcache.flushes));
+	if (used >= sizeof(text))
+		used = sizeof(text) - 1;
+	if (pcache.loads.n) {
+		used += snprintf(text + used, sizeof(text) - used, " %u pieces loaded in %lu ms (%lu at most),",
+				 pcache.loads.n, (unsigned long)(pcache.loads.ns / 1000000),
+				 (unsigned long)(pcache.loads.longest / 1000000));
+		memset(&pcache.loads, 0, sizeof(pcache.loads));
+		if (used >= sizeof(text))
+			used = sizeof(text) - 1;
+	}
+	if (pcache.stores.n) {
+		used += snprintf(text + used, sizeof(text) - used, " %u written behind in %lu ms (%lu at most),",
+				 pcache.stores.n, (unsigned long)(pcache.stores.ns / 1000000),
+				 (unsigned long)(pcache.stores.longest / 1000000));
+		memset(&pcache.stores, 0, sizeof(pcache.stores));
+		if (used >= sizeof(text))
+			used = sizeof(text) - 1;
+	}
+	if (pcache.snapshots_made) {
+		used += snprintf(text + used, sizeof(text) - used, " %u copies across flushes,", pcache.snapshots_made);
+		pcache.snapshots_made = 0;
+		if (used >= sizeof(text))
+			used = sizeof(text) - 1;
+	}
+	if (pcache.overflow)
+		snprintf(text + used, sizeof(text) - used, " %d pieces beyond the arena,", pcache.overflow);
+	mutexUnlock(&pcache.lock);
+	mutexLock(&pcache.image->lock);
+	image_report_one(pcache.image, text, sizeof(text));
+	mutexUnlock(&pcache.image->lock);
+	if (used < sizeof(text) && text[strlen(text) - 1] == ',')
+		text[strlen(text) - 1] = 0;
+	host_log("%s\n", text);
+}
+
+static void disk_report(void)
+{
+	struct image *images[] = { &root_image, &profile_image };
+
+	for (int i = 0; i < 2; i++) {
+		char text[200];
+
+		if (!images[i]->file)
+			continue;
+		if (images[i] == &profile_image && pcache.count) {
+			profile_cache_report();
+			continue;
+		}
+		snprintf(text, sizeof(text), "gx: disk: %s:", images[i]->name ? images[i]->name : "?");
+		mutexLock(&images[i]->lock);
+		image_report_one(images[i], text, sizeof(text));
+		mutexUnlock(&images[i]->lock);
+		if (text[strlen(text) - 1] == ',') {
+			text[strlen(text) - 1] = '\n';
+			host_log("%s", text);
+		}
+	}
+}
+
+static struct image root_image = { .name = "root" }, profile_image = { .name = "profile" };
 static struct lkl_disk root_disk = { .handle = &root_image };
 static struct lkl_disk profile_disk = { .handle = &profile_image };
 static int profile_mounted;
@@ -1843,14 +2762,19 @@ static int image_request(struct lkl_disk disk, struct lkl_blk_req *req)
 	struct image *image = disk.handle;
 	int status = LKL_DEV_BLK_STATUS_OK;
 
+	if (image == &profile_image && pcache.count)
+		return cached_request(req);
 	if (req->type == LKL_DEV_BLK_TYPE_FLUSH || req->type == LKL_DEV_BLK_TYPE_FLUSH_OUT) {
 		/* The kernel wants what it wrote to be safe: on the card, not in
 		 * a buffer of ours. Its journal counts on it. */
 		mutexLock(&image->lock);
 		if (image->written) {
+			u64 started = armGetSystemTick();
+
 			if (fflush(image->file) || fsync(fileno(image->file)))
 				status = LKL_DEV_BLK_STATUS_IOERR;
 			image->written = 0;
+			image_counted(&image->flushes, started, 0);
 		}
 		mutexUnlock(&image->lock);
 		return status;
@@ -1859,6 +2783,9 @@ static int image_request(struct lkl_disk disk, struct lkl_blk_req *req)
 	    (req->type != LKL_DEV_BLK_TYPE_WRITE || image != &profile_image))
 		return LKL_DEV_BLK_STATUS_UNSUP;
 	mutexLock(&image->lock);
+	u64 started = armGetSystemTick();
+	size_t bytes = 0;
+
 	if (fseeko(image->file, req->sector * 512, SEEK_SET))
 		status = LKL_DEV_BLK_STATUS_IOERR;
 	for (int i = 0; i < req->count && status == LKL_DEV_BLK_STATUS_OK; i++) {
@@ -1870,9 +2797,11 @@ static int image_request(struct lkl_disk disk, struct lkl_blk_req *req)
 			done = fwrite(req->buf[i].iov_base, 1, len, image->file);
 			image->written = 1;
 		}
+		bytes += len;
 		if (done != len)
 			status = LKL_DEV_BLK_STATUS_IOERR;
 	}
+	image_counted(req->type == LKL_DEV_BLK_TYPE_READ ? &image->reads : &image->writes, started, bytes);
 	mutexUnlock(&image->lock);
 	return status;
 }
@@ -2447,6 +3376,33 @@ static int import_tree(const char *host, const char *guest)
 
 static char commands[MAX_COMMANDS][1024];
 static int always_menu;                /* programs.txt has a line "#menu" */
+/* And "#cpu 1785", "#gpu 921", "#mem 1600" (MHz) ask for the clocks: the
+ * three cores run at 1020 MHz by default, the most is what a game may ask
+ * for (what RetroArch and sys-clk set). The nearest rate the system offers
+ * is taken. The system sets the clocks for the next program by itself. */
+static struct { const char *name; PcvModuleId module; unsigned most, asked; ClkrstSession session; int open; } clocks[] = {
+	{ "cpu", PcvModuleId_CpuBus, 1785 }, { "gpu", PcvModuleId_GPU, 921 }, { "mem", PcvModuleId_EMC, 1600 },
+};
+#define CLOCK_COUNT (sizeof(clocks) / sizeof(clocks[0]))
+static int clocks_known;
+
+/* The clocks as they are now (a plugin may change them under us): with the
+ * thread table, every 30 s. */
+static void report_clocks(void)
+{
+	char text[120];
+	size_t used = 0;
+
+	if (!clocks_known)
+		return;
+	for (size_t i = 0; i < CLOCK_COUNT && used < sizeof(text) - 1; i++) {
+		u32 hz = 0;
+
+		if (clocks[i].open && R_SUCCEEDED(clkrstGetClockRate(&clocks[i].session, &hz)))
+			used += snprintf(text + used, sizeof(text) - used, " %s %u MHz", clocks[i].name, hz / 1000000);
+	}
+	host_log("gx: clocks:%s\n", text);
+}
 static const char *root_image_name;   /* @<image>: an ext4 image next to the program as the root */
 static const char *profile_name;      /* =<image>: one that is the guest's /root, and written */
 static int browser;                   /* -b: the program is a Chromium to drive (cdp.c) */
@@ -2490,7 +3446,11 @@ static void read_commands(void)
 		line[strcspn(line, "\r\n")] = 0;
 		if (!strcmp(line, "#menu"))
 			always_menu = 1;
-		else if (line[0] && line[0] != '#')
+		else if (line[0] == '#') {
+			for (size_t i = 0; i < CLOCK_COUNT; i++)
+				if (!strncmp(line + 1, clocks[i].name, 3) && line[4] == ' ')
+					clocks[i].asked = atoi(line + 5);
+		} else if (line[0])
 			strcpy(commands[command_count++], line);
 	}
 	if (f)
@@ -2498,6 +3458,59 @@ static void read_commands(void)
 	/* No list: no menu either, see main(). */
 	if (!command_count)
 		strcpy(commands[0], DEFAULT_COMMAND);
+}
+
+/* The clocks programs.txt asks for, through clkrst as a game does; the
+ * ones found are logged in any case. */
+static void set_clocks(void)
+{
+	char text[200];
+	size_t used = 0;
+	Result rc = clkrstInitialize();
+
+	if (R_FAILED(rc)) {
+		host_log("gx: clocks: clkrst is not to be had (%#x)\n", rc);
+		return;
+	}
+	for (size_t i = 0; i < CLOCK_COUNT && used < sizeof(text) - 1; i++) {
+		ClkrstSession s;
+		u32 hz = 0, after = 0, rates[32];
+		PcvClockRatesListType type;
+		s32 count = 0;
+		unsigned asked = clocks[i].asked > clocks[i].most ? clocks[i].most : clocks[i].asked;
+
+		if (R_FAILED(rc = clkrstOpenSession(&s, clocks[i].module, 3))) {
+			used += snprintf(text + used, sizeof(text) - used, " %s unknown (%#x)", clocks[i].name, rc);
+			continue;
+		}
+		clocks[i].session = s;
+		clocks[i].open = 1;
+		clocks_known = 1;
+		clkrstGetClockRate(&s, &hz);
+		if (!asked) {
+			used += snprintf(text + used, sizeof(text) - used, " %s %u MHz", clocks[i].name, hz / 1000000);
+		} else {
+			u32 want = asked * 1000000, best = 0;
+
+			/* The nearest of the rates offered, if they can be asked. */
+			if (R_SUCCEEDED(clkrstGetPossibleClockRates(&s, rates, 32, &type, &count)))
+				for (s32 r = 0; r < count && r < 32; r++) {
+					u32 off = rates[r] > want ? rates[r] - want : want - rates[r];
+					u32 best_off = best > want ? best - want : want - best;
+
+					if (!best || off < best_off)
+						best = rates[r];
+				}
+			if (best)
+				want = best;
+			rc = clkrstSetClockRate(&s, want);
+			clkrstGetClockRate(&s, &after);
+			used += snprintf(text + used, sizeof(text) - used, " %s %u MHz asked, %u set%s", clocks[i].name,
+					 asked, after / 1000000, R_FAILED(rc) ? " (refused)" : "");
+		}
+	}
+	/* The sessions stay open, for report_clocks(). */
+	host_log("gx: clocks:%s\n", text);
 }
 
 /* Returns the command chosen with the d-pad and A, or -1 if the HOME menu
@@ -2602,8 +3615,11 @@ static void run(void *arg)
 		snprintf(path, sizeof(path), GX_DIR "/%s", root_image_name);
 		root_image.file = fopen(path, "rb");
 		if (root_image.file) {
-			/* The SD card is slow by small pieces. */
-			setvbuf(root_image.file, NULL, _IOFBF, 1 << 20);
+			/* The SD card is slow by small pieces, but a megabyte
+			 * takes it 40 ms, and the kernel's processor is held for
+			 * every read (the browser's program is faulted in by
+			 * pages: run 42 stuttered on it). 64 KB is a few ms. */
+			setvbuf(root_image.file, NULL, _IOFBF, 1 << 16);
 			disk_id = lkl_disk_add(&root_disk);
 		}
 		if (disk_id < 0) {
@@ -2622,6 +3638,7 @@ static void run(void *arg)
 		}
 		if (profile_image.file) {
 			setvbuf(profile_image.file, NULL, _IOFBF, 1 << 16);
+			profile_cache_init(&profile_image);
 			profile_id = lkl_disk_add(&profile_disk);
 		}
 		if (profile_id < 0)
@@ -2889,6 +3906,8 @@ static void watchdog(void *arg)
 		hitch_report();
 		gx_report_calls();
 		nx_report_holds();
+		disk_report();
+		nat_report();
 		wl_report();
 		gmem_report();
 		if (gl_swaps != swaps) {
@@ -2900,6 +3919,13 @@ static void watchdog(void *arg)
 				 gl_spacing[0], gl_spacing[1], gl_spacing[2], gl_spacing[3], gl_spacing[4]);
 			memset(gl_spacing, 0, sizeof(gl_spacing));
 			swaps = gl_swaps;
+			if (gl_compiles || gl_links) {
+				host_log("gx: gl: %u shaders compiled, %u programs linked, %lu ms in all (%lu at most)\n",
+					 gl_compiles, gl_links, (unsigned long)(gl_compile_ns / 1000000),
+					 (unsigned long)(gl_compile_longest_ns / 1000000));
+				gl_compiles = gl_links = 0;
+				gl_compile_ns = gl_compile_longest_ns = 0;
+			}
 			gl_longest_gap_ns = 0;
 		}
 		/* The long part, every 30 s: the lines take time on the card,
@@ -2907,6 +3933,7 @@ static void watchdog(void *arg)
 		if (seconds % 30 == 0) {
 			report_kernel_use();
 			host_log("gx: host threads: %d\n", count_threads() + 1);   /* and this one */
+			report_clocks();
 			gx_report_threads();
 		}
 		if (!kernel_up) {
@@ -3000,6 +4027,7 @@ int main(int argc, char **argv)
 	}
 	consoleClear();
 	log_file = fopen(GX_DIR "/chromium-nx.log", "w");
+	set_clocks();
 
 	if (commands[choice][0] == '[' && strchr(commands[choice], ']'))
 		memmove(commands[choice], strchr(commands[choice], ']') + 1,
@@ -3094,6 +4122,9 @@ int main(int argc, char **argv)
 	 * memory (cookies among it) and ends by itself. */
 	/* The system's patience is some 15 s in all (appletLockExit()): the
 	 * browser gets 8 s to close by itself, the profile 4 s to unmount. */
+	u64 exit_started = armGetSystemTick();
+	s64 left_ms;
+
 	if (wayland) {
 		wl_close();
 		for (int i = 0; i < 800 && !finished && !faulted && !wl_closed(); i++)
@@ -3111,6 +4142,12 @@ int main(int argc, char **argv)
 	 * closed: other threads (the kernel's, the disk's) may still be in
 	 * them, and a closed file under a thread is a crash with no report.
 	 * Ending the process closes them. */
+	/* What the kernel wrote to the profile's disk is in memory until the
+	 * writer thread has put it on the card: three seconds for it. Before
+	 * print_lock is taken: it logs. */
+	left_ms = 14000 - (s64)(armTicksToNs(armGetSystemTick() - exit_started) / 1000000);
+	profile_cache_drain(left_ms < 500 ? 500 : left_ms > 3000 ? 3000 : left_ms);
+	sync_log();
 	for (int i = 0; i < 100 && !mutexTryLock(&print_lock); i++)
 		svcSleepThread(10000000ULL);   /* not for ever: its holder may be stuck */
 	if (log_file) {

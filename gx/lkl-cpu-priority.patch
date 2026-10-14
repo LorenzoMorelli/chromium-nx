@@ -1,27 +1,52 @@
+diff --git a/arch/lkl/include/asm/cpu.h b/arch/lkl/include/asm/cpu.h
+index dd2cd0fc2..bf73179a9 100644
+--- a/arch/lkl/include/asm/cpu.h
++++ b/arch/lkl/include/asm/cpu.h
+@@ -7,7 +7,7 @@ int lkl_cpu_try_run_irq(int irq);
+ int lkl_cpu_init(void);
+ void lkl_cpu_shutdown(void);
+ void lkl_cpu_wait_shutdown(void);
+-void lkl_cpu_change_owner(lkl_thread_t owner);
++void lkl_cpu_change_owner(lkl_thread_t owner, const char *comm);
+ void lkl_cpu_set_irqs_pending(void);
+ 
+ #endif /* _ASM_LKL_CPU_H */
 diff --git a/arch/lkl/include/uapi/asm/host_ops.h b/arch/lkl/include/uapi/asm/host_ops.h
-index c6fb872e3..2b456575e 100644
+index c6fb872e3..d07467ecb 100644
 --- a/arch/lkl/include/uapi/asm/host_ops.h
 +++ b/arch/lkl/include/uapi/asm/host_ops.h
-@@ -154,6 +154,14 @@ struct lkl_host_operations {
+@@ -154,6 +154,20 @@ struct lkl_host_operations {
  	int (*thread_equal)(lkl_thread_t a, lkl_thread_t b);
  	void *(*thread_stack)(unsigned long *size);
  
 +	/* gx: told when a thread asks for the CPU, gets it, lets it go, or
-+	 * hands it to another (arch/lkl/kernel/cpu.c); any may be NULL. The
-+	 * host raises the holder's priority and keeps account of the holding. */
++	 * hands it to another (arch/lkl/kernel/cpu.c), with the name of the
++	 * task that holds it next where the kernel knows it; any may be NULL.
++	 * The host raises the holder's priority and keeps account of the
++	 * holding. */
 +	void (*cpu_asked)(void);
 +	void (*cpu_got)(void);
-+	void (*cpu_released)(void);
-+	void (*cpu_handed)(lkl_thread_t to);
++	void (*cpu_released)(const char *comm);
++	void (*cpu_handed)(lkl_thread_t to, const char *comm);
++	/* And once the thread handed to has been woken (arch/lkl/kernel/threads.c):
++	 * the one that handed it keeps the holder's priority until then, or
++	 * it is a thread of the guest's priority waking it, late. */
++	void (*cpu_handed_over)(void);
 +
  	struct lkl_tls_key *(*tls_alloc)(void (*destructor)(void *));
  	void (*tls_free)(struct lkl_tls_key *key);
  	int (*tls_set)(struct lkl_tls_key *key, void *data);
 diff --git a/arch/lkl/kernel/cpu.c b/arch/lkl/kernel/cpu.c
-index 4afab4817..932f533c8 100644
+index 4afab4817..af96aa414 100644
 --- a/arch/lkl/kernel/cpu.c
 +++ b/arch/lkl/kernel/cpu.c
-@@ -72,6 +72,8 @@ static int __cpu_try_get_lock(int n)
+@@ -1,4 +1,5 @@
+ #include <linux/kernel.h>
++#include <linux/sched.h>
+ #include <linux/sched/stat.h>
+ #include <asm/host_ops.h>
+ #include <asm/cpu.h>
+@@ -72,6 +73,8 @@ static int __cpu_try_get_lock(int n)
  
  	cpu.owner = self;
  	cpu.count++;
@@ -30,16 +55,23 @@ index 4afab4817..932f533c8 100644
  
  	return 1;
  }
-@@ -89,6 +91,8 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
+@@ -83,12 +86,14 @@ static void __cpu_try_get_unlock(int lock_ret, int n)
+ 	__sync_fetch_and_sub(&cpu.shutdown_gate, n);
+ }
+ 
+-void lkl_cpu_change_owner(lkl_thread_t owner)
++void lkl_cpu_change_owner(lkl_thread_t owner, const char *comm)
+ {
+ 	lkl_ops->mutex_lock(cpu.lock);
  	if (cpu.count > 1)
  		lkl_bug("bad count while changing owner\n");
  	cpu.owner = owner;
 +	if (lkl_ops->cpu_handed)
-+		lkl_ops->cpu_handed(owner);
++		lkl_ops->cpu_handed(owner, comm);
  	lkl_ops->mutex_unlock(cpu.lock);
  }
  
-@@ -96,6 +100,8 @@ int lkl_cpu_get(void)
+@@ -96,6 +101,8 @@ int lkl_cpu_get(void)
  {
  	int ret;
  
@@ -48,12 +80,47 @@ index 4afab4817..932f533c8 100644
  	ret = __cpu_try_get_lock(1);
  
  	while (ret == 0) {
-@@ -145,6 +151,8 @@ void lkl_cpu_put(void)
+@@ -145,6 +152,8 @@ void lkl_cpu_put(void)
  	}
  
  	cpu.owner = 0;
 +	if (lkl_ops->cpu_released)
-+		lkl_ops->cpu_released();
++		lkl_ops->cpu_released(current->comm);
  
  	lkl_ops->mutex_unlock(cpu.lock);
  }
+diff --git a/arch/lkl/kernel/setup.c b/arch/lkl/kernel/setup.c
+index 57b075200..2184e61a8 100644
+--- a/arch/lkl/kernel/setup.c
++++ b/arch/lkl/kernel/setup.c
+@@ -109,7 +109,7 @@ int __init lkl_start_kernel(const char *fmt, ...)
+ 	lkl_ops->sem_down(init_sem);
+ 	lkl_ops->sem_free(init_sem);
+ 	current_thread_info()->tid = lkl_ops->thread_self();
+-	lkl_cpu_change_owner(current_thread_info()->tid);
++	lkl_cpu_change_owner(current_thread_info()->tid, current->comm);
+ 
+ 	lkl_cpu_put();
+ 	is_running = 1;
+diff --git a/arch/lkl/kernel/threads.c b/arch/lkl/kernel/threads.c
+index 84564d528..c50c8d025 100644
+--- a/arch/lkl/kernel/threads.c
++++ b/arch/lkl/kernel/threads.c
+@@ -97,7 +97,7 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	abs_prev = prev;
+ 
+ 	BUG_ON(!_next->tid);
+-	lkl_cpu_change_owner(_next->tid);
++	lkl_cpu_change_owner(_next->tid, next->comm);
+ 
+ 	if (test_bit(TIF_SCHED_JB, &_prev_flags)) {
+ 		/* Atomic. Must be done before wakeup next */
+@@ -106,6 +106,8 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	}
+ 
+ 	lkl_ops->sem_up(_next->sched_sem);
++	if (lkl_ops->cpu_handed_over)
++		lkl_ops->cpu_handed_over();
+ 	if (test_bit(TIF_SCHED_JB, &_prev_flags)) {
+ 		lkl_ops->jmp_buf_longjmp(&_prev_jb, 1);
+ 	} else {
