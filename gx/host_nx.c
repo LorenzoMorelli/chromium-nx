@@ -2148,6 +2148,66 @@ static EGLBoolean gl_terminate(EGLDisplay dpy)
 
 /* What follows only watches: a guest that draws with the GPU (a Chromium told
  * to) says little about why it gave up, and the log is all there is to go by. */
+/*
+ * The GPU's timer queries, hidden from the guest. The browser times its
+ * frames with them when it can (GL_EXT_disjoint_timer_query), and on this
+ * GPU (nouveau) they are of no use: it has no clock to read (GL_TIMESTAMP
+ * is refused, run 119), and the browser then counts no frame as presented.
+ * Its notice of full screen is never "seen", and it leaves full screen 1.5 s
+ * after it went there (its watchdog, runs 112-118). Without them it times
+ * frames with fences, on the processor's clock, and stays (run 119).
+ */
+static int gl_hidden(const char *ext)
+{
+	return ext && (!strcmp(ext, "GL_EXT_disjoint_timer_query") || !strcmp(ext, "GL_EXT_timer_query") ||
+		       !strcmp(ext, "GL_ARB_timer_query"));
+}
+
+static const GLubyte *gl_get_string(GLenum name)
+{
+	static char *filtered;
+	const char *all = (const char *)glGetString(name);
+	char *made;
+
+	if (name != GL_EXTENSIONS || !all)
+		return (const GLubyte *)all;
+	/* Made whole before it is published: threads of two contexts ask. */
+	if (!__atomic_load_n(&filtered, __ATOMIC_ACQUIRE) && (made = malloc(strlen(all) + 1))) {
+		const char *p = all;
+		char *out = made, *none = NULL;
+
+		while (*p) {
+			const char *end = strchr(p, ' ');
+			size_t len = end ? (size_t)(end - p) : strlen(p);
+			char word[96];
+
+			snprintf(word, sizeof(word), "%.*s", (int)len, p);
+			if (len && !gl_hidden(word)) {
+				memcpy(out, p, len);
+				out += len;
+				*out++ = ' ';
+			}
+			p += len;
+			while (*p == ' ')
+				p++;
+		}
+		*out = 0;
+		if (!__atomic_compare_exchange_n(&filtered, &none, made, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			free(made);
+	}
+	made = __atomic_load_n(&filtered, __ATOMIC_ACQUIRE);
+	return (const GLubyte *)(made ? made : all);
+}
+
+static const GLubyte *gl_get_stringi(GLenum name, GLuint index)
+{
+	const GLubyte *(*real)(GLenum, GLuint) = (const GLubyte *(*)(GLenum, GLuint))gl_raw("glGetStringi");
+	const GLubyte *s = real ? real(name, index) : NULL;
+
+	/* Kept in the count, under a name nobody knows. */
+	return name == GL_EXTENSIONS && gl_hidden((const char *)s) ? (const GLubyte *)"GL_GX_hidden_timer_query" : s;
+}
+
 static EGLBoolean gl_swap_buffers(EGLDisplay dpy, EGLSurface surface)
 {
 	int done = glwin_swap(dpy, surface);
@@ -2264,6 +2324,32 @@ static u64 audio_gaps, audio_gap_ns, audio_starved_since;
 /* And how the player feeds the ring: writes since the last report, and the
  * longest wait between two of them. */
 static u64 audio_writes, audio_last_write, audio_longest_wait_ns;
+/* When the player last gave a sound (not only silence): while one plays, the
+ * console neither dims the screen nor goes to sleep (run 112 slept in the
+ * middle of an episode). A pause stops the writes, a muted video writes
+ * zeroes: either lets it sleep again after AUDIO_AWAKE. */
+#define AUDIO_AWAKE 10000000000ULL   /* ns */
+static volatile u64 audio_sound_at;
+
+/* From audio_feed(), now and then: the console told whether media plays. */
+static void audio_keep_awake(void)
+{
+	static u64 checked;
+	static int awake;
+	u64 now = armGetSystemTick();
+	int playing;
+
+	if (checked && armTicksToNs(now - checked) < 1000000000ULL)
+		return;
+	checked = now;
+	playing = audio_sound_at && armTicksToNs(now - audio_sound_at) < AUDIO_AWAKE;
+	if (playing != awake && R_SUCCEEDED(appletSetMediaPlaybackState(playing))) {
+		awake = playing;
+		if (gx_diag)
+			host_log("gx: audio: %s\n", playing ? "a sound plays: the console stays awake" :
+				 "no sound: the console may sleep");
+	}
+}
 
 static void audio_feed(void *arg)
 {
@@ -2281,6 +2367,7 @@ static void audio_feed(void *arg)
 		count = 0;
 		if (audio_pending && R_SUCCEEDED(audoutGetReleasedAudioOutBuffer(&released, &count)))
 			audio_pending -= count;
+		audio_keep_awake();
 		mutexLock(&audio_lock);
 		have = audio_written - audio_taken;
 		/* A whole chunk, or what there is when nothing else is left to
@@ -2387,6 +2474,11 @@ static long gx_audio_write(const s16 *frames, long count)
 			audio_longest_wait_ns = wait;
 		audio_last_write = now;
 		audio_writes++;
+		for (long i = 0; i < count * 2; i++)
+			if (frames[i]) {
+				audio_sound_at = now;
+				break;
+			}
 	}
 	room = AUDIO_RING - (audio_written - audio_taken);
 	if ((u64)count > room)
@@ -2449,6 +2541,8 @@ void *host_symbol(const char *name)
 		{ "eglMakeCurrent", gl_make_current },
 		{ "glDebugMessageCallback", gl_debug_message_callback },
 		{ "glDebugMessageCallbackKHR", gl_debug_message_callback },
+		{ "glGetString", gl_get_string },
+		{ "glGetStringi", gl_get_stringi },
 	};
 
 	if (!strcmp(name, "gx_audio_open"))
@@ -3853,6 +3947,11 @@ int host_input(struct cdp_input *in)
 	} else if (wayland && (down & HidNpadButton_Y)) {
 		/* The keyboard, on the address of the window. */
 		in->type = CDP_KEYBOARD;
+	} else if (wayland && (down & HidNpadButton_Minus)) {
+		/* Full screen and back: F11, the browser's own key for it,
+		 * which also takes a page's video out of full screen. */
+		in->type = CDP_KEY;
+		in->x = 87;
 	} else if (wayland && (down & (HidNpadButton_Up | HidNpadButton_Down | HidNpadButton_Left |
 				       HidNpadButton_Right))) {
 		/* The arrow keys, which move the focus from one thing of the
@@ -4121,6 +4220,7 @@ static void read_commands(void)
 			always_menu = 1;
 		else if (!strcmp(line, "#diag"))
 			gx_diag = 1;
+
 		else if (line[0] == '#') {
 			for (size_t i = 0; i < CLOCK_COUNT; i++)
 				if (!strncmp(line + 1, clocks[i].name, 3) && line[4] == ' ')

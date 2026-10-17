@@ -74,6 +74,8 @@ struct object {
 	uint32_t pool, surface, pending, xdg, toplevel;
 	int32_t offset, width, height, stride;
 	uint8_t attached, configured;
+	uint8_t full_screen;   /* wl_surface of a window: what it was last told */
+	uint8_t entered;       /* wl_surface: told it is on the screen */
 };
 
 struct pool {
@@ -431,13 +433,15 @@ static void keyboard_focus(void);
 
 /* The window is the screen, whatever it asks to be: maximized (1), which is
  * what makes a browser drop the margin it draws its shadow in, and active
- * (4); full-screen (2) when it asks for that, which is a page that wants the
- * whole screen for a video. */
-static void configure_window(struct object *surface, int full_screen)
+ * (4); full-screen (2) while it asks for that, which is a page that wants
+ * the whole screen for a video. What it asked is remembered: any configure
+ * that comes later (a maximize, a decoration's) says it again. */
+static void configure_window(struct object *surface)
 {
 	static const uint32_t states[] = { 1, 4, 2 };
 
-	event(surface->toplevel, 0, "iia", WL_SCREEN_WIDTH, WL_SCREEN_HEIGHT, states, full_screen ? 3 : 2);
+	event(surface->toplevel, 0, "iia", WL_SCREEN_WIDTH, WL_SCREEN_HEIGHT, states,
+	      surface->full_screen ? 3 : 2);
 	event(surface->xdg, 0, "u", serial++);   /* xdg_surface.configure */
 }
 
@@ -448,10 +452,14 @@ static void commit(uint32_t id)
 	if (surface->toplevel && !surface->configured) {
 		surface->configured = 1;
 		main_surface = id;
-		configure_window(surface, 0);
-		if (output_id)
-			event(id, 0, "u", output_id);    /* wl_surface.enter */
+		configure_window(surface);
 		keyboard_focus();
+	}
+	/* Every surface is on the one screen, the window's and the ones laid
+	 * over it (subsurfaces, popups) alike. */
+	if (!surface->entered && output_id) {
+		surface->entered = 1;
+		event(id, 0, "u", output_id);    /* wl_surface.enter */
 	}
 	if (surface->attached) {
 		struct popup *p = popup_of(id);
@@ -879,7 +887,14 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 			   objects[o->surface].configured) {
 			/* set and unset maximized, set and unset full-screen: it
 			 * is told what it is, which it waits for. */
-			configure_window(&objects[o->surface], opcode == 11);
+			if (gx_diag)
+				host_log("gx: wayland: the window asks to be %s, at %lu ms\n",
+					 (const char *[]){ "maximized", "not maximized", "full-screen",
+							   "not full-screen" }[opcode - 9],
+					 (unsigned long)(host_now_ns() / 1000000));
+			if (opcode >= 11)
+				objects[o->surface].full_screen = opcode == 11;
+			configure_window(&objects[o->surface]);
 		}
 		break;
 	case T_SUBSURFACE:
@@ -947,7 +962,7 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 			create(w[0], T_DECORATION, 1)->surface = toplevel->surface;
 			event(w[0], 0, "u", 2);   /* configure: the server's side */
 			if (toplevel->surface < MAX_OBJECTS && objects[toplevel->surface].configured)
-				event(objects[toplevel->surface].xdg, 0, "u", serial++);
+				configure_window(&objects[toplevel->surface]);
 		}
 		break;
 	case T_DECORATION:
@@ -956,7 +971,7 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 		} else {                      /* set_mode, unset_mode: ours all the same */
 			event(id, 0, "u", 2);
 			if (o->surface < MAX_OBJECTS && objects[o->surface].configured)
-				event(objects[o->surface].xdg, 0, "u", serial++);
+				configure_window(&objects[o->surface]);
 		}
 		break;
 	}

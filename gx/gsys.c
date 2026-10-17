@@ -702,6 +702,32 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 		host_random((void *)f->x[0], f->x[1]);
 		return f->x[1];
 
+	case 179: {                        /* sysinfo */
+		/* The RAM: what the guest holds and can still be given (the
+		 * pool, and what the host's heap could lend it), not the
+		 * kernel's own few hundred MB. Chromium sizes by it, V8 its JS
+		 * heap among others (about half of it: run 92 died at the 272 MB
+		 * that 512 MB gave), unless --enable-low-end-device-mode, which
+		 * makes it 512 MB whatever is said here. A host without a pool
+		 * leaves it alone. */
+		uint64_t free_pages = host_free_pages();
+		long ret;
+
+		if (!gmem_accessible(f->x[0], 112, 1))
+			return -GX_EFAULT;
+		ret = lkl_syscall(nr, params);
+		if (!ret && free_pages < (1UL << 40)) {
+			uint64_t *info = (uint64_t *)f->x[0];
+			uint32_t unit = *(uint32_t *)(f->x[0] + 104);   /* mem_unit */
+
+			if (!unit)
+				unit = 1;
+			info[4] = (gmem_committed_pages() + free_pages) * GX_PAGE / unit;   /* totalram */
+			info[5] = free_pages * GX_PAGE / unit;                               /* freeram */
+		}
+		return ret;
+	}
+
 	case 261:                          /* prlimit64 */
 		if (f->x[1] == 3 /* RLIMIT_STACK */ && !f->x[2] && f->x[3]) {
 			uint64_t *lim = (uint64_t *)f->x[3];

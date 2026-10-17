@@ -21,6 +21,7 @@
  * to the file when its last view goes, so that a later mapping finds it. On
  * a host without such memory, every view of a file is at the same address.
  */
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -149,6 +150,37 @@ struct pleaf {
 };
 static struct pleaf *pleaves[LEAVES];
 static uint8_t uniform[LEAVES];
+/*
+ * And a copy of each leaf, apart, with a sum of it kept as it changes: run
+ * 120 died on compiled code whose pages' states in the table were bytes no
+ * state is (8f dc 46 13 cc 4a be cf 00..., twice), written over by something
+ * that is not gx's own. Every 30 s (gmem_report()) the leaves are held up
+ * to their copies: the one that does not match the sum was written over,
+ * which is said, and put right from the other.
+ */
+static struct pleaf *pshadow[LEAVES];
+static uint64_t psum[LEAVES];
+static uint64_t table_overwrites;
+
+/* Byte off of leaf i (the leaf as bytes: state, discarded, ahead) to v, in
+ * the leaf, its copy and its sum. */
+static inline void leaf_put(uint64_t i, size_t off, uint8_t v)
+{
+	uint8_t *b = (uint8_t *)pleaves[i], *c = (uint8_t *)pshadow[i];
+
+	psum[i] += ((uint64_t)v - b[off]) * (off + 1);
+	b[off] = c[off] = v;
+}
+
+static uint64_t leaf_sum(const struct pleaf *l)
+{
+	const uint8_t *b = (const uint8_t *)l;
+	uint64_t sum = 0;
+
+	for (size_t off = 0; off < sizeof(*l); off++)
+		sum += (uint64_t)b[off] * (off + 1);
+	return sum;
+}
 static uint64_t leaves_now, leaves_peak;   /* for the report */
 static uint64_t maps_generation;   /* see gmem_maps_text() */
 
@@ -168,11 +200,14 @@ static struct pleaf *leaf_for(uint64_t p)
 	if (l)
 		return l;
 	l = calloc(1, sizeof(*l));
-	if (!l) {
+	pshadow[i] = calloc(1, sizeof(*l));
+	if (!l || !pshadow[i]) {
 		host_log("gx: no memory for the state of the guest's pages\n");
 		abort();
 	}
 	memset(l->state, uniform[i], LEAF_PAGES);
+	memcpy(pshadow[i], l, sizeof(*l));
+	psum[i] = leaf_sum(l);
 	pleaves[i] = l;
 	if (++leaves_now > leaves_peak)
 		leaves_peak = leaves_now;
@@ -207,7 +242,9 @@ static void set_states(uint64_t first, uint8_t state, uint64_t n)
 			p = to;
 			continue;
 		}
-		memset(&leaf_for(p)->state[p - from], state, to - p);
+		leaf_for(p);
+		for (uint64_t q = p; q < to; q++)
+			leaf_put(i, offsetof(struct pleaf, state) + (q - from), state);
 		p = to;
 	}
 }
@@ -645,8 +682,49 @@ static void report_touch(void)
 	}
 }
 
+/* The leaves against their copies (see pshadow), under the lock. */
+static void check_table(void)
+{
+	host_lock_acquire(lock);
+	for (uint64_t i = 0; i < LEAVES; i++) {
+		struct pleaf *l = pleaves[i], *c = pshadow[i];
+		const uint8_t *bad, *good;
+		size_t first = 0, last = 0;
+		char was[100], now[100];
+		int leaf_bad;
+
+		if (!l || !memcmp(l, c, sizeof(*l)))
+			continue;
+		leaf_bad = leaf_sum(c) == psum[i];
+		bad = (const uint8_t *)(leaf_bad ? l : c);
+		good = (const uint8_t *)(leaf_bad ? c : l);
+		while (first < sizeof(*l) && bad[first] == good[first])
+			first++;
+		for (last = sizeof(*l); last > first && bad[last - 1] == good[last - 1]; last--)
+			;
+		was[0] = now[0] = 0;
+		for (size_t k = first; k < last && k < first + 32; k++) {
+			snprintf(was + strlen(was), sizeof(was) - strlen(was), "%02x", good[k]);
+			snprintf(now + strlen(now), sizeof(now) - strlen(now), "%02x", bad[k]);
+		}
+		if (table_overwrites++ < 20)
+			host_log("gx: the pages' table was written over: %s of %#lx, bytes %zu-%zu (pages %#lx-), at %p; "
+				 "was %s, now %s%s\n", leaf_bad ? "the leaf" : "the copy",
+				 (unsigned long)((uint64_t)arena + i * LEAF_PAGES * GX_PAGE), first, last - 1,
+				 (unsigned long)((uint64_t)arena + (i * LEAF_PAGES + (first < LEAF_PAGES ? first : 0)) * GX_PAGE),
+				 (void *)(bad + first), was, now, leaf_sum(l) != psum[i] && leaf_sum(c) != psum[i] ?
+				 " (and neither matches: both kept as they are)" : "");
+		if (leaf_bad)
+			memcpy(l, c, sizeof(*l));
+		else if (leaf_sum(l) == psum[i])
+			memcpy(c, l, sizeof(*l));
+	}
+	host_lock_release(lock);
+}
+
 void gmem_report(void)
 {
+	check_table();
 	if (touch_bits) {
 		host_lock_acquire(lock);
 		report_touch();
@@ -786,6 +864,16 @@ void gmem_report(void)
 static int bit(const uint8_t *map, uint64_t i) { return map[i / 8] >> (i % 8) & 1; }
 static void set_bit(uint8_t *map, uint64_t i) { map[i / 8] |= 1 << (i % 8); }
 static void clear_bit(uint8_t *map, uint64_t i) { map[i / 8] &= ~(1 << (i % 8)); }
+/* A bit of page p's leaf, in the bitmap at off in the leaf (discarded, ahead). */
+static void leaf_bit(uint64_t p, size_t off, int on)
+{
+	uint64_t i = p / LEAF_PAGES, k = p % LEAF_PAGES;
+	uint8_t *b;
+
+	leaf_for(p);
+	b = (uint8_t *)pleaves[i] + off + k / 8;
+	leaf_put(i, off + k / 8, on ? (uint8_t)(*b | 1 << (k % 8)) : (uint8_t)(*b & ~(1 << (k % 8))));
+}
 /* The two bits of page p (see struct pleaf). */
 static int disc(uint64_t p)
 {
@@ -807,7 +895,7 @@ static int ahd(uint64_t p)
 static void discard(uint64_t p)
 {
 	if (!disc(p)) {
-		set_bit(leaf_for(p)->discarded, p % LEAF_PAGES);
+		leaf_bit(p, offsetof(struct pleaf, discarded), 1);
 		given_up_zeroed_pages += PS(p) == (PG_USED | PG_COMMITTED);
 	}
 }
@@ -815,7 +903,7 @@ static void discard(uint64_t p)
 static void undiscard(uint64_t p)
 {
 	if (disc(p)) {
-		clear_bit(pleaves[p / LEAF_PAGES]->discarded, p % LEAF_PAGES);
+		leaf_bit(p, offsetof(struct pleaf, discarded), 0);
 		given_up_zeroed_pages -= PS(p) == (PG_USED | PG_COMMITTED);
 	}
 }
@@ -825,7 +913,7 @@ static void undiscard(uint64_t p)
 static void mark_ahead(uint64_t p)
 {
 	if (!ahd(p)) {
-		set_bit(leaf_for(p)->ahead, p % LEAF_PAGES);
+		leaf_bit(p, offsetof(struct pleaf, ahead), 1);
 		ahead_pages++;
 	}
 }
@@ -833,7 +921,7 @@ static void mark_ahead(uint64_t p)
 static void unmark_ahead(uint64_t p)
 {
 	if (ahd(p)) {
-		clear_bit(pleaves[p / LEAF_PAGES]->ahead, p % LEAF_PAGES);
+		leaf_bit(p, offsetof(struct pleaf, ahead), 0);
 		ahead_pages--;
 	}
 }

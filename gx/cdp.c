@@ -488,7 +488,8 @@ static int metrics_first_id, metrics_last_id;
 static const char buffered_script[] =
 	"(()=>{let s=0,n=0;for(const v of document.querySelectorAll('video')){n++;"
 	"for(let i=0;i<v.buffered.length;i++)s+=v.buffered.end(i)-v.buffered.start(i)}"
-	"return 'gx-buf:'+n+':'+s.toFixed(0)})()";
+	"const m=performance.memory;"
+	"return 'gx-buf:'+n+':'+s.toFixed(0)+':'+(m?m.jsHeapSizeLimit>>20:0)})()";
 
 static void ask_metrics(void)
 {
@@ -533,10 +534,20 @@ static void handle_metrics(const char *message)
 			 metric(message, "Nodes"), metric(message, "Documents"), metric(message, "Frames"),
 			 metric(message, "LayoutObjects"), metric(message, "JSEventListeners"));
 	} else if ((at = strstr(message, "gx-buf:"))) {
-		int videos = 0, seconds = 0;
+		int videos = 0, seconds = 0, limit = 0;
 
-		if (sscanf(at, "gx-buf:%d:%d", &videos, &seconds) == 2 && videos)
+		sscanf(at, "gx-buf:%d:%d:%d", &videos, &seconds, &limit);
+		if (videos)
 			host_log("gx: page: %d video elements, %d s of media buffered\n", videos, seconds);
+		{
+			static int said_limit;
+
+			/* V8's limit for the JS heap: it follows the RAM Chromium
+			 * is told the machine has (sysinfo, gsys.c). */
+			if (limit && limit != said_limit)
+				host_log("gx: page: the JS heap may grow to %d MB\n", limit);
+			said_limit = limit;
+		}
 	}
 }
 

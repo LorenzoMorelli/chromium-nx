@@ -79,6 +79,7 @@ struct window {
 	int32_t width, height;
 	unsigned texture;              /* its picture, once it has presented one */
 	int drawn;
+	int presented;                 /* once: for the log */
 };
 
 static struct window windows[MAX_WINDOWS];
@@ -337,8 +338,13 @@ void *glwin_create(void *dpy, void *config, void *guest_window)
 	w->used = 1;
 	w->guest = guest_window;
 	measure(w);
-	if (gx_trace)
-		host_log("gx: gl: a window surface for wl_surface %u, %dx%d\n", w->id, w->width, w->height);
+	/* With the diagnostics, when each window and its first picture come:
+	 * a browser's notice of full screen has 1.5 s to be on the screen, or
+	 * the browser leaves full screen (it takes the notice not shown for a
+	 * page that hides it). */
+	if (gx_trace || gx_diag)
+		host_log("gx: gl: a window surface for wl_surface %u, %dx%d, at %lu ms\n", w->id, w->width,
+			 w->height, (unsigned long)(host_now_ns() / 1000000));
 	return w;
 }
 
@@ -349,6 +355,9 @@ int glwin_swap(void *dpy, void *surface)
 	if (!w)
 		return -1;
 	measure(w);
+	if (gx_diag && !w->presented++)
+		host_log("gx: gl: wl_surface %u presents for the first time, %dx%d, at %lu ms\n", w->id, w->width,
+			 w->height, (unsigned long)(host_now_ns() / 1000000));
 	if (gx_trace) {
 		int x = 0, y = 0, place = wl_surface_place(w->id, &x, &y);
 
