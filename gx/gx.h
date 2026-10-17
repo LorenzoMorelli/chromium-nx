@@ -25,6 +25,7 @@
 #define GX_MAP_FIXED 0x10
 #define GX_MAP_ANONYMOUS 0x20
 #define GX_MAP_FIXED_NOREPLACE 0x100000
+#define GX_MAP_STACK 0x20000
 
 #define GX_ENOENT 2
 #define GX_EINTR 4
@@ -67,6 +68,20 @@ struct gx_thread {
 	uint64_t host_id;
 	char name[16];
 	uint64_t syscalls, reported_syscalls, reported_cpu_ns;
+	/* The last syscalls of this thread that failed (gsys.c), for the
+	 * report of a thread that dies: run 82's browser ended itself for
+	 * want of memory, and the log had no refusal of gx's to show for it.
+	 * The errors that are a way of life (EAGAIN, EINTR, ENOENT...) are
+	 * left out. */
+	struct gx_failed { long nr, ret; uint64_t a0, a1; } failed[4];
+	unsigned failed_n;
+	/* What this thread lost to the guest's memory (gmem.c): waits for
+	 * its lock, and the turns of compiled code it took; for the report
+	 * of the page's thread, whose time is what the user waits for. */
+	uint64_t lock_wait_ns, turn_ns, turns, turn_worst_ns;
+	uint64_t reported_lock_wait_ns, reported_turn_ns, reported_turns;
+	uint64_t fault_retried;   /* the address of a fault tried again (gmem_fault()) */
+	uint64_t stack_lo, stack_top, stack_ready;   /* see gmem_stack_syscall() */
 };
 
 #define GX_MAX_THREADS 256
@@ -89,11 +104,13 @@ void gx_enter_frame(struct gx_frame *frame, struct gx_thread *self) __attribute_
 
 /* gmem.c */
 int gmem_init(void);
-long gmem_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, uint64_t off);
-long gmem_munmap(uint64_t addr, uint64_t len);
+/* from: the syscall that asks, for the record of code given up (NULL: gx's own). */
+long gmem_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, uint64_t off,
+	       const struct gx_frame *from);
+long gmem_munmap(uint64_t addr, uint64_t len, const struct gx_frame *from);
 long gmem_mprotect(uint64_t addr, uint64_t len, int prot);
 long gmem_brk(uint64_t addr);
-long gmem_madvise(uint64_t addr, uint64_t len, int advice);
+long gmem_madvise(uint64_t addr, uint64_t len, int advice, const struct gx_frame *from);
 /* Whether the guest may read (or write) all of [addr, addr+len). */
 int gmem_accessible(uint64_t addr, uint64_t len, int write);
 int gmem_in_memory_fs(int fd);
@@ -117,12 +134,26 @@ uint64_t gmem_unpatched_site(uint64_t exit);
 void gmem_report(void);
 
 /* For the host to call when the guest's memory at addr refused an access (a
- * jump to it if exec, a read or a write otherwise): returns whether the access
- * is one to try again. See gmem.c on memory writable and executable. */
-int gmem_fault(uint64_t addr, int exec);
+ * read, a write or a jump; a read is not turned around unless the page is not
+ * there yet): returns whether the access is one to try again. See gmem.c on
+ * memory writable and executable. */
+#define GX_FAULT_READ 0
+#define GX_FAULT_WRITE 1
+#define GX_FAULT_EXEC 2
+int gmem_fault(uint64_t addr, int access, uint64_t pc, uint64_t lr);
+/* For a crash report: the last turns of the unit of compiled code around addr. */
+void gmem_report_turns(uint64_t addr);
+/* Every 30 s: the files with shared mappings and their memory. */
+void gmem_report_shared(void);
+/* Before a syscall: see gmem.c. */
+void gmem_stack_syscall(uint64_t sp, struct gx_thread *t);
 uint64_t gmem_unit_states(uint64_t addr, char *text, size_t room);
 int gmem_page_state(uint64_t addr);
-const char *gmem_fault_refused(uint64_t addr, int *state, int *exec);   /* why the last one was not turned around */
+const char *gmem_fault_refused(uint64_t addr, int *state, int *access);   /* why the last one was not turned around */
+void gmem_report_code_given_up(uint64_t addr);   /* who last unmapped code around addr */
+/* The code last given up around addr, for a report that may neither take a
+ * lock nor format text: whether there is one, and what it was. */
+int gmem_code_given_up_last(uint64_t addr, uint64_t *from, uint64_t *len, uint64_t *pc, uint64_t *lr);
 
 /* gelf.c */
 struct gx_image {
@@ -145,6 +176,11 @@ void gx_report_calls(void);   /* the calls that held the kernel longest */
  * what it was started with, and it panics when that is gone. */
 void gx_report_kernel_memory(void);
 extern int gx_trace;
+/* The log's details (each 10 s: video, audio, the kernel's calls, the
+ * pictures' hitches, the threads...; Chromium's measures over DevTools):
+ * off unless asked for ("#diag" in programs.txt, GX_DIAG=1 on the PC). What
+ * a crash or a hang needs to be told is said whatever this is. */
+extern int gx_diag;
 /* How many processors the guest is told about; to be called once the kernel
  * runs and its /sys is mounted, before the guest starts. One by default. */
 void gx_set_cpus(int count);
@@ -194,6 +230,16 @@ void host_thread_nice(uint64_t thread, const char *name, int nice);   /* setprio
  * the host's priority while it lasts, not the guest's. */
 void host_work_begin(void);
 void host_work_end(void);
+/* The lock of the guest's memory (gmem.c) taken and let go: held above the
+ * time-sliced guest, so that its holder is not left waiting for a slice while
+ * every thread that touches memory waits for it; a turn of compiled code at
+ * the host's work's priority. */
+void host_hold_begin(int turn);
+void host_hold_end(void);
+/* Pages the host can still commit for the guest (gmem.c gives back what it
+ * can when they run low). */
+uint64_t host_free_pages(void);
+uint64_t gmem_committed_pages(void);   /* for a host that only counts */
 void host_thread_call_me(const char *what);   /* a thread of the host's says what it is for */
 /* The calling host thread is on the drawing path (the Wayland loop grants
  * the browser its frames): the priority of what draws, above the guest's. */
@@ -229,8 +275,16 @@ void host_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 struct gpool {
 	uint8_t *used;
 	size_t pages, free, hint;
+	size_t chunk;   /* pages of a piece: see gpool_init_chunks() */
 };
 int gpool_init(struct gpool *pool, size_t pages);
+/* A pool of up to chunks pieces of chunk_pages each, none there yet: pieces
+ * come and go by gpool_add() and gpool_remove() (only when all of it is free). */
+int gpool_init_chunks(struct gpool *pool, size_t chunks, size_t chunk_pages);
+void gpool_add(struct gpool *pool, size_t c);
+int gpool_remove(struct gpool *pool, size_t c);
+int gpool_chunk_free(const struct gpool *pool, size_t c);
+int gpool_chunk_absent(const struct gpool *pool, size_t c);
 size_t gpool_take(struct gpool *pool, size_t n, size_t *first);
 void gpool_give(struct gpool *pool, size_t first, size_t n);
 

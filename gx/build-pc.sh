@@ -17,7 +17,7 @@ CC=aarch64-linux-gnu-gcc
 CROSS_LIB=/usr/aarch64-linux-gnu/lib
 QEMU=qemu-aarch64-static
 SYSROOT=$OUT/sysroot
-TESTS="hello threads dl timers rawsvc maps"
+TESTS="hello threads dl timers rawsvc maps fpfault stackgrow videostress"
 NET_TESTS="net curl-http curl-https"
 ARM64_LD=/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
 
@@ -26,7 +26,7 @@ mkdir -p "$OUT" "$SYSROOT/lib" "$SYSROOT/bin" || exit 1
 echo "== gx"
 # Dynamically linked: the host's EGL and GLES are loaded with dlopen(). qemu
 # finds the loader and the libraries in the arm64 packages of the image.
-$CC -O2 -g -Wall -Wextra -Wno-unused-parameter -DGX_ARENA_SIZE='(256UL << 30)' \
+$CC -O2 -g -Wall -Wextra -Wno-unused-parameter -DGX_ARENA_SIZE='(512UL << 30)' \
 	-I"$LKL/include" -I"$SRC" \
 	"$SRC"/tramp.S "$SRC"/gmem.c "$SRC"/gpool.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/host_posix.c \
 	"$LKL/liblkl.a" -lavcodec -lavutil -lpthread -lrt -ldl \
@@ -45,10 +45,11 @@ $CC -g -shared -fPIC -Wl,-soname,libgx-unpatched.so "$SRC/tests/unpatched.S" \
 	-o "$SYSROOT/lib/libgx-unpatched.so" || exit 1
 
 # libgxvideo for the guest, loaded ahead of a browser: its H.264 decoder
-# becomes the host's (guest/video.c, video.c).
+# becomes the host's (guest/video.c, video.c), and Widevine can be started
+# more than once in the browser's one process (guest/cdm.c).
 printf 'GX_THUNK(gx_video_%s)\n' available open send receive copy flush close >"$OUT/video.list"
 $CC -O2 -g -Wall -shared -fPIC -Wl,-soname,libgxvideo.so -DGX_LIST="\"$OUT/video.list\"" \
-	"$SRC/guest/hostlib.c" "$SRC/guest/video.c" -o "$SYSROOT/lib/libgxvideo.so" || exit 1
+	"$SRC/guest/hostlib.c" "$SRC/guest/video.c" "$SRC/guest/cdm.c" -o "$SYSROOT/lib/libgxvideo.so" || exit 1
 
 # libEGL and libGLESv2 for the guest: thunks to the host's, one per function
 # the Khronos headers declare.
@@ -115,6 +116,10 @@ for t in $TESTS; do
 		[ -e "$OUT/gles.ppm" ] && python3 "$SRC/ppm2png.py" "$OUT/gles.ppm" "$OUT/gles.png" ;;
 	net)
 		run $t "^PASS$" -n "$SYSROOT" /bin/net ;;
+	videostress)
+		# The host's software decoder stands in for the Switch's hardware.
+		mkdir -p "$SYSROOT/share" && cp "$SRC/tests/h264.bin" "$SYSROOT/share/h264.bin"
+		GX_VIDEO=1 run $t "^PASS$" "$SYSROOT" /bin/videostress /share/h264.bin 15 ;;
 	curl-http)
 		run $t "Example Domain" -n "$SYSROOT" /bin/curl -sS -m 60 http://example.com/ ;;
 	curl-https)

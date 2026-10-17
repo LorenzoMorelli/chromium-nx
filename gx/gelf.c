@@ -87,11 +87,11 @@ int gelf_load(const char *path, struct gx_image *img)
 		 * and gmem leaves it zero. */
 		if (ph[i].filesz &&
 		    gmem_mmap(start, ph[i].filesz + skew, prot, GX_MAP_FIXED, fd,
-			      ph[i].offset - skew) < 0)
+			      ph[i].offset - skew, NULL) < 0)
 			goto fail;
 		if (mem_end > file_end &&
 		    gmem_mmap(file_end, mem_end - file_end, prot,
-			      GX_MAP_FIXED | GX_MAP_ANONYMOUS, -1, 0) < 0)
+			      GX_MAP_FIXED | GX_MAP_ANONYMOUS, -1, 0, NULL) < 0)
 			goto fail;
 	}
 	lkl_sys_close(fd);
@@ -140,7 +140,7 @@ int gx_exec(const char *path, int argc, char **argv, char **envp)
 		return -1;
 	gmem_set_brk(exe.end);
 
-	stack = gmem_mmap(0, STACK_SIZE, GX_PROT_READ | GX_PROT_WRITE, GX_MAP_ANONYMOUS, -1, 0);
+	stack = gmem_mmap(0, STACK_SIZE, GX_PROT_READ | GX_PROT_WRITE, GX_MAP_ANONYMOUS, -1, 0, NULL);
 	if (stack < 0)
 		return -1;
 	top = stack + STACK_SIZE;

@@ -117,11 +117,11 @@ ARCH="-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE"
 # -iquote: LKL's host sources find their own headers, and nothing else does.
 # The arena is as large as on the PC (Chromium fills 120 GB of addresses) if
 # the console has that much to reserve.
-CFLAGS="-g -O2 -Wall -ffunction-sections $ARCH -D__SWITCH__ -DGX_ARENA_SIZE=(256UL<<30) \
+CFLAGS="-g -O2 -Wall -ffunction-sections $ARCH -D__SWITCH__ -DGX_ARENA_SIZE=(512UL<<30) \
 	-I$DEVKITPRO/libnx/include -I$PORTLIBS/include -I$OUT/include -I$SRC/nx -I$SRC \
 	-iquote $OUT/lkl"
 objs=
-for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gpool.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/host_nx.c \
+for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gpool.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/host_nx.c "$SRC"/nx/bigheap.c \
 	"$OUT"/gl_table.c "$SRC"/../nro/source/nx_host.c "$OUT"/lkl/iomem.c "$OUT"/lkl/jmp_buf.c \
 	"$OUT"/lkl/utils.c "$OUT"/lkl/virtio.c "$OUT"/lkl/virtio_net.c "$OUT"/lkl/virtio_blk.c \
 	"$OUT"/lkl/net.c "$OUT"/lkl/fs.c; do
@@ -130,7 +130,9 @@ for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gpool.c "$SRC
 	objs="$objs $o"
 done
 # Mesa is C++ inside.
-${CROSS}g++ -specs=$DEVKITPRO/libnx/switch.specs -g $ARCH -Wl,-Map,"$OUT/gx.map" \
+# The host's large allocations go to a region of their own (nx/bigheap.c).
+WRAP=-Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc,--wrap=memalign,--wrap=aligned_alloc
+${CROSS}g++ -specs=$DEVKITPRO/libnx/switch.specs -g $ARCH $WRAP -Wl,-Map,"$OUT/gx.map" \
 	$objs "$OUT/lkl-nro.o" -L$PORTLIBS/lib -L$DEVKITPRO/libnx/lib \
 	-lavcodec -ldav1d -lswresample -lavutil \
 	-lEGL -lGLESv2 -lglapi -ldrm_nouveau -lpng -lturbojpeg -lz -lnx -lm -o "$OUT/gx.elf"
@@ -211,15 +213,12 @@ if [ -e "$PC_OUT/chromium-full-switch.ext4" ] && [ -e "$PC_OUT/chromium-full.cmd
 	# one (what gx says by default) it decodes video on two threads and
 	# keeps its other pools as small.
 	F="-w -b -c3 @chromium-full.ext4 =profile.ext4 $(cat "$PC_OUT/chromium-full.cmd")"
-	# As sites see a phone: the lighter pages (YouTube's m. site among them).
-	# The name has to say Android and Mobile; --use-mobile-user-agent alone
-	# only sets the "mobile" client hint on Linux. The platform hint stays
-	# "Linux" (Chromium has no switch for it).
-	MOBILE="--user-agent=\"Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Mobile Safari/537.36\" --use-mobile-user-agent"
+	# Chromium's own user agent (desktop Linux): told it is a phone, sites
+	# like Netflix and the Chrome Web Store send it to their "unsupported" page.
 	{
-		echo "[Chromium, the whole browser (GPU)] $F $MOBILE --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu https://www.google.com/"
+		echo "[Chromium, the whole browser (GPU)] $F --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu https://www.google.com/"
 		[ -n "${DEV:-}" ] || echo "[Chromium NX (chromium-shell, GPU)] -w -b @chromium.ext4 /usr/lib/chromium/chromium-shell --no-sandbox --single-process --no-zygote --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu --ozone-platform=wayland --enable-spatial-navigation --remote-debugging-pipe https://www.google.com/"
-		echo "[Chromium, the whole browser (no GPU)] $F $MOBILE --disable-gpu https://www.google.com/"
+		echo "[Chromium, the whole browser (no GPU)] $F --disable-gpu https://www.google.com/"
 		# And YouTube's interface for a remote control (sites see a
 		# television), made for weak processors.
 		echo "[YouTube for televisions (GPU)] $F --user-agent=\"Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) Version/6.0 Chrome/154.0.0.0 TV Safari/537.36\" --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu https://www.youtube.com/tv"

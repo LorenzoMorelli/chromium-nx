@@ -99,11 +99,49 @@ CODE_BEGIN __libnx_exception_entry
     // storage, with room for little. Below the context too, should the
     // kernel have put it on that stack.
     ldr x4, [x1, #80]
-    sub x5, x4, x1
+    // But not for a fault within 128 KB of that sp: the thread's stack may
+    // be growing into pages gmem commits when first touched (gmem.c,
+    // is_lazy()), and the handler would fault there again. Those take a
+    // stack of gx's own, one thread at a time (x8: its lock, held by this
+    // frame; nothing else uses x8 here, and the kernel gives x0-x8 back).
+    mov x8, xzr
+    cmp w2, #0x15               // not for an svc: its far is an old one
+    b.eq 7f
+    ldr x5, [x1, #112]
+    sub x5, x5, x4
+    add x5, x5, #0x20, lsl #12
+    cmp x5, #0x40, lsl #12
+    b.hs 7f
+    adrp x8, gx_emergency_lock
+    add x8, x8, :lo12:gx_emergency_lock
+8:  ldaxr w6, [x8]
+    cbnz w6, 10f
+    mov w6, #1
+    stxr w7, w6, [x8]
+    cbnz w7, 8b
+    b 11f
+    // Taken: asleep a while rather than spinning, so that a holder of a
+    // lower priority runs (Horizon gives no turns across priorities).
+10: clrex
+    stp x0, x1, [sp, #-48]!     // an svc may change x0-x8: kept on the
+    stp x2, x3, [sp, #16]       // handler's own small stack (libnx uses it too)
+    str x8, [sp, #32]
+    mov x0, #50000              // 50 us
+    svc #0x0b                   // svcSleepThread
+    ldr x8, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp], #48
+    b 8b
+11:
+    adrp x4, gx_emergency_top
+    add x4, x4, :lo12:gx_emergency_top
+    b 9f
+7:  sub x5, x4, x1
     cmp x5, #4096
     csel x4, x1, x4, lo
-    sub x4, x4, #1024
+9:  sub x4, x4, #1024
     and x4, x4, #~15
+    str x8, [x4, #640]
     stp x0, x1, [x4, #0]
     stp x9, x10, [x4, #16]
     stp x11, x12, [x4, #32]
@@ -131,7 +169,10 @@ CODE_BEGIN __libnx_exception_entry
     orr w4, w4, w5
     ldr x0, [x1, #112]          // the address that was refused (x1: the context, read before w1 is set)
     ldr w2, [x1, #108]          // and the esr: its fault status says whether it was the permission
+    ldr x3, [x1, #88]           // the pc and the lr: who it was, for gmem's record of turns
+    ldr x6, [x1, #72]
     mov w1, w4
+    mov x4, x6
     bl gx_nx_fault
 4:  mov w7, w0
     mov x4, sp
@@ -150,7 +191,10 @@ CODE_BEGIN __libnx_exception_entry
     ldp x3, x29, [x4, #96]
     ldp x0, x1, [x4, #0]
     mov sp, x3
-    cbz w7, .Lgx_not_ours
+    ldr x5, [x4, #640]          // the emergency stack, given back last
+    cbz x5, 6f
+    stlr wzr, [x5]
+6:  cbz w7, .Lgx_not_ours
     mov w0, wzr                 // turned around: the thread tries again
     bl svcReturnFromException
     b .
@@ -324,3 +368,13 @@ CODE_BEGIN __libnx_exception_returnentry
     b .
 CODE_END
 
+
+// gx: the stack of the handler for faults near the thread's stack pointer
+// (see above), and its lock.
+    .section .bss.gx_emergency, "aw", %nobits
+    .align 4
+gx_emergency_lock:
+    .space 16
+gx_emergency_stack:
+    .space 0x10000
+gx_emergency_top:

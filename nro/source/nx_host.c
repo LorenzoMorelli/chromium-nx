@@ -24,45 +24,13 @@ void host_thread_forget(unsigned int handle);    /* host_nx.c: a thread closed (
 /* The host's work on a guest thread (the video's decode and copy, video.c):
  * below the kernel and the sound, above anything the browser asks for. */
 #define NX_WORK_PRIO     0x30
+/* The lock of the guest's memory held for anything but a turn of compiled
+ * code (gmem.c): above the time-sliced guest, where its holder waited for
+ * its slice behind the workers with every thread that touches memory behind
+ * it (run 73: held 102 ms, ran 3.4 of it); level with what draws, which it
+ * then never takes a core from (at the work's priority it did, run 70). */
+#define NX_HOLD_PRIO     0x3A
 #define NX_THREAD_CORE   (-2)
-
-/*
- * Distribuicao de core (v13): todas as threads do kernel em core -2/mesma prio
- * nunca preemptavam umas as outras no escalonador do Horizon — quem roda so cede
- * o core ao BLOQUEAR. O fflush do oplog (I/O real no SD) forcava esse bloqueio;
- * sem ele, uma thread monopolizava o unico core (starvation → boot trava).
- * Espalhar por 3 cores permite paralelismo real. Round-robin atomico.
- */
-static int nx_next_core;
-
-static int nx_pick_core(void)
-{
-	return __atomic_fetch_add(&nx_next_core, 1, __ATOMIC_RELAXED) % 3;
-}
-
-/* ---------- oplog: ring buffer de operacoes despejado no SD a cada 1s ----------
- * ponytail: instrumentacao de debug do boot; remover quando o kernel subir */
-
-#define OPLOG_MAX 4000
-
-static unsigned long long oplog_ctr;
-static Mutex oplog_mutex;
-static FILE *oplog_file;
-
-/* v13: oplog DESLIGADO. Testa a hipotese pura de starvation de core — se bootar
- * so com a distribuicao de cores (sem I/O de debug), e a correcao definitiva. */
-static const int oplog_enabled;
-
-static void oplog(const char *op, void *p)
-{
-	if (!oplog_enabled)
-		return;
-	mutexLock(&oplog_mutex);
-	oplog_ctr++;
-	mutexUnlock(&oplog_mutex);
-	(void)op;
-	(void)p;
-}
 
 /* ---------- print / panic ---------- */
 
@@ -94,7 +62,6 @@ static void nx_panic(void)
 {
 	const char msg[] = "\n*** LKL KERNEL PANIC (aperte HOME para sair) ***\n";
 
-	oplog("PANIC", NULL);
 	nx_print(msg, sizeof(msg) - 1);
 	/* a thread de display continua fazendo o flush; so dormimos aqui */
 	while (1)
@@ -125,19 +92,16 @@ static struct lkl_sem *nx_sem_alloc(int count)
 	mutexInit(&s->m);
 	condvarInit(&s->cv);
 	s->count = count;
-	oplog("sem_alloc", s);
 	return s;
 }
 
 static void nx_sem_free(struct lkl_sem *s)
 {
-	oplog("sem_free", s);
 	free(s);
 }
 
 static void nx_sem_up(struct lkl_sem *s)
 {
-	oplog("sem_up", s);
 	mutexLock(&s->m);
 	s->count++;
 	condvarWakeOne(&s->cv);
@@ -146,13 +110,11 @@ static void nx_sem_up(struct lkl_sem *s)
 
 static void nx_sem_down(struct lkl_sem *s)
 {
-	oplog("sem_down>", s);
 	mutexLock(&s->m);
 	while (s->count == 0)
 		condvarWait(&s->cv, &s->m);
 	s->count--;
 	mutexUnlock(&s->m);
-	oplog("sem_down<", s);
 }
 
 /* ---------- mutex ---------- */
@@ -174,29 +136,24 @@ static struct lkl_mutex *nx_mutex_alloc(int recursive)
 		rmutexInit(&mx->rm);
 	else
 		mutexInit(&mx->m);
-	oplog("mutex_alloc", mx);
 	return mx;
 }
 
 static void nx_mutex_free(struct lkl_mutex *mx)
 {
-	oplog("mutex_free", mx);
 	free(mx);
 }
 
 static void nx_mutex_lock(struct lkl_mutex *mx)
 {
-	oplog("mutex_lock>", mx);
 	if (mx->recursive)
 		rmutexLock(&mx->rm);
 	else
 		mutexLock(&mx->m);
-	oplog("mutex_lock<", mx);
 }
 
 static void nx_mutex_unlock(struct lkl_mutex *mx)
 {
-	oplog("mutex_unlock", mx);
 	if (mx->recursive)
 		rmutexUnlock(&mx->rm);
 	else
@@ -217,8 +174,10 @@ static void nx_mutex_unlock(struct lkl_mutex *mx)
 static struct {
 	Handle handle;
 	s32 base;        /* the thread's own priority, read once */
+	s32 current;     /* the priority set last, by this table or told to it */
 	int boosted;
 	int working;     /* in the host's work: NX_WORK_PRIO unless boosted */
+	int holding;     /* holding the lock of the guest's memory (gmem.c): NX_HOLD_PRIO, or the work's */
 	char comm[16];   /* the kernel task it runs, as last told */
 	u64 cpu_at_got;  /* its processor time when it got the kernel's processor */
 	u64 got_at;      /* when it got the kernel's processor, while it has it */
@@ -242,6 +201,7 @@ static int boost_slot(Handle handle)
 			return -1;
 		boosted[free].handle = handle;
 		boosted[free].base = prio;
+		boosted[free].current = prio;
 		boosted[free].boosted = 0;
 	}
 	return free;
@@ -256,8 +216,25 @@ static s32 due_priority(int i)
 
 	if (boosted[i].boosted && NX_THREAD_PRIO < prio)
 		prio = NX_THREAD_PRIO;
-	else if (boosted[i].working && NX_WORK_PRIO < prio)
+	else if ((boosted[i].working || boosted[i].holding == 2) && NX_WORK_PRIO < prio)
 		prio = NX_WORK_PRIO;
+	else if (boosted[i].holding == 1 && NX_HOLD_PRIO < prio)
+		prio = NX_HOLD_PRIO;
+	return prio;
+}
+
+/* The priority the slot is due, if it is not the one set last; -1 if it is.
+ * The call to the kernel is spared when nothing changes: the turns of
+ * compiled code (run 78: 1,500 in 10 s) take and let go of the lock of the
+ * guest's memory at the work's priority, which the thread is at already
+ * while it is in the host's work. */
+static s32 due_change(int i)
+{
+	s32 prio = due_priority(i);
+
+	if (prio == boosted[i].current)
+		return -1;
+	boosted[i].current = prio;
 	return prio;
 }
 
@@ -270,7 +247,7 @@ static void boost(Handle handle)
 	i = boost_slot(handle);
 	if (i >= 0 && !boosted[i].boosted) {
 		boosted[i].boosted = 1;
-		prio = due_priority(i);
+		prio = due_change(i);
 	}
 	mutexUnlock(&boost_lock);
 	if (prio >= 0)
@@ -286,7 +263,7 @@ static void unboost(Handle handle)
 	i = boost_slot(handle);
 	if (i >= 0 && boosted[i].boosted) {
 		boosted[i].boosted = 0;
-		prio = due_priority(i);
+		prio = due_change(i);
 	}
 	mutexUnlock(&boost_lock);
 	if (prio >= 0)
@@ -303,7 +280,31 @@ void nx_thread_working(Handle handle, int working)
 	i = boost_slot(handle);
 	if (i >= 0 && boosted[i].working != working) {
 		boosted[i].working = working;
-		prio = due_priority(i);
+		prio = due_change(i);
+	}
+	mutexUnlock(&boost_lock);
+	if (prio >= 0)
+		svcSetThreadPriority(handle, prio);
+}
+
+/* The lock of the guest's memory taken (holding = 1, or 2 for a turn of
+ * compiled code: at the work's priority) or let go (0). A thread of
+ * the guest's priority that holds it is time-sliced like any other, and
+ * every thread that touches memory waits behind it while it waits for its
+ * slice (run 69: a hold of 0.1 ms on average reached 149 ms, and threads
+ * waited 0.8-2 s every 10 s). Held at the host's work's priority, it lets
+ * go in what its own work takes. A flag of its own, not the work's: the
+ * video's work must not end when its thread lets the lock go. */
+void nx_thread_holding(Handle handle, int holding)
+{
+	int i;
+	s32 prio = -1;
+
+	mutexLock(&boost_lock);
+	i = boost_slot(handle);
+	if (i >= 0 && boosted[i].holding != holding) {
+		boosted[i].holding = holding;
+		prio = due_change(i);
 	}
 	mutexUnlock(&boost_lock);
 	if (prio >= 0)
@@ -330,8 +331,10 @@ void nx_thread_register(Handle handle, s32 base)
 	i = boost_slot(handle);
 	if (i >= 0) {
 		boosted[i].base = base;
+		boosted[i].current = base;
 		boosted[i].boosted = 0;
 		boosted[i].working = 0;
+		boosted[i].holding = 0;
 		boosted[i].got_at = 0;
 		boosted[i].comm[0] = 0;
 	}
@@ -347,7 +350,7 @@ void nx_thread_base_priority(Handle handle, s32 prio)
 	mutexLock(&boost_lock);
 	i = boost_slot(handle);
 	if (i >= 0)
-		boosted[i].base = prio;
+		boosted[i].base = boosted[i].current = prio;   /* the host sets it right after */
 	mutexUnlock(&boost_lock);
 }
 
@@ -639,20 +642,17 @@ static lkl_thread_t nx_thread_create(void (*f)(void *), void *arg)
 	rc = threadCreate(t, f, arg, NULL, NX_THREAD_STACK, NX_THREAD_PRIO,
 			  NX_THREAD_CORE);
 	if (R_FAILED(rc)) {
-		oplog("thread_create FAIL rc", (void *)(uintptr_t)rc);
 		free(t);
 		return 0;
 	}
 	nx_thread_register(t->handle, NX_THREAD_PRIO);
 	rc = threadStart(t);
 	if (R_FAILED(rc)) {
-		oplog("thread_start FAIL rc", (void *)(uintptr_t)rc);
 		nx_thread_forget(t->handle);
 		threadClose(t);
 		free(t);
 		return 0;
 	}
-	oplog("thread_create", t);
 	return (lkl_thread_t)t;
 }
 
@@ -660,12 +660,10 @@ static void nx_thread_detach(void)
 {
 	/* ponytail: sem detach no Horizon; Thread structs de threads
 	 * não-joinadas vazam (poucos KB, threads do kernel vivem até o fim) */
-	oplog("thread_detach", NULL);
 }
 
 static void nx_thread_exit(void)
 {
-	oplog("thread_exit", NULL);
 	threadExit();
 }
 
@@ -673,13 +671,11 @@ static int nx_thread_join(lkl_thread_t tid)
 {
 	Thread *t = (Thread *)tid;
 
-	oplog("thread_join>", t);
 	if (R_FAILED(threadWaitForExit(t)))
 		return -1;
 	host_thread_forget(t->handle);   /* host_nx.c: its labels, and this table */
 	threadClose(t);
 	free(t);
-	oplog("thread_join<", t);
 	return 0;
 }
 
@@ -717,7 +713,6 @@ static struct lkl_tls_key *nx_tls_alloc(void (*destructor)(void *))
 	if (!k)
 		return NULL;
 	k->slot = threadTlsAlloc(destructor);
-	oplog("tls_alloc", (void *)(intptr_t)k->slot);
 	if (k->slot < 0) {
 		free(k);
 		return NULL;
@@ -727,7 +722,6 @@ static struct lkl_tls_key *nx_tls_alloc(void (*destructor)(void *))
 
 static void nx_tls_free(struct lkl_tls_key *k)
 {
-	oplog("tls_free", (void *)(intptr_t)k->slot);
 	threadTlsFree(k->slot);
 	free(k);
 }
@@ -749,7 +743,6 @@ static void *nx_mem_alloc(unsigned long size)
 {
 	void *p = malloc(size);
 
-	oplog("mem_alloc", (void *)size);
 	return p;
 }
 
@@ -762,7 +755,6 @@ static void *nx_page_alloc(unsigned long size)
 {
 	void *p = memalign(0x1000, size);
 
-	oplog("page_alloc", (void *)size);
 	return p;
 }
 
@@ -805,7 +797,6 @@ static void nx_timer_thread(void *arg)
 		if (R_FAILED(condvarWaitTimeout(&t->cv, &t->m, t->delta_ns)) &&
 		    !t->stop && !t->armed) {
 			mutexUnlock(&t->m);
-			oplog("timer_fire", t);
 			t->fn();
 			mutexLock(&t->m);
 		}
@@ -828,7 +819,7 @@ static void *nx_timer_alloc(void (*fn)(void))
 	 * O timer e o tick do escalonador do Linux: cada disparo destrava a proxima
 	 * troca de contexto. Na mesma prio das threads do kernel, ele nunca era
 	 * escalonado quando elas monopolizavam o core, e o tick nao chegava (boot
-	 * travava). O fflush do oplog mascarava isso ao forcar as threads a bloquear.
+	 * travava).
 	 */
 	rc = threadCreate(&t->thread, nx_timer_thread, t, NULL, 0x8000,
 			  0x20, NX_THREAD_CORE);
@@ -843,7 +834,6 @@ static void *nx_timer_alloc(void (*fn)(void))
 		free(t);
 		return NULL;
 	}
-	oplog("timer_alloc", t);
 	return t;
 }
 
@@ -851,7 +841,6 @@ static int nx_timer_set_oneshot(void *timer, unsigned long delta)
 {
 	struct nx_timer *t = timer;
 
-	oplog("timer_set", (void *)delta);
 	mutexLock(&t->m);
 	t->delta_ns = delta;
 	t->armed = 1;
@@ -864,7 +853,6 @@ static void nx_timer_free(void *timer)
 {
 	struct nx_timer *t = timer;
 
-	oplog("timer_free", t);
 	mutexLock(&t->m);
 	t->stop = 1;
 	condvarWakeAll(&t->cv);
@@ -875,17 +863,15 @@ static void nx_timer_free(void *timer)
 	free(t);
 }
 
-/* ---------- jmp_buf (com oplog) ---------- */
+/* ---------- jmp_buf ---------- */
 
 static void nx_jmp_buf_set(struct lkl_jmp_buf *jmpb, void (*f)(void))
 {
-	oplog("jmp_set", jmpb);
 	jmp_buf_set(jmpb, f);
 }
 
 static void nx_jmp_buf_longjmp(struct lkl_jmp_buf *jmpb, int val)
 {
-	oplog("jmp_longjmp", jmpb);
 	jmp_buf_longjmp(jmpb, val);
 }
 

@@ -75,12 +75,20 @@
  * of the program was read from the card again and again, each read holding
  * the kernel (sys67 pread 500-750 ms per 10 s during the first minute of a
  * video, the stutter of run 42). With 640 MB the program stays cached. */
-#define KERNEL_ARGS "mem=640M loglevel=4"
+#define KERNEL_ARGS "mem=512M loglevel=4"
 /* Left to malloc for stacks (a megabyte a thread, eighty threads), libnx, the
  * GPU driver and the video decoder, whose pictures are here too: with 256 MB a
  * third 1080p video in a row left no stack for a new thread. Less when the
  * homebrew runs as an applet and the whole heap is a few hundred megabytes. */
-#define HEAP_KEPT (384UL << 20)
+/* What the host keeps of the heap for itself: gx's own tables, the video's
+ * pictures and Mesa's buffers for the GPU, which libdrm_nouveau takes with
+ * memalign(). Runs 81-83 started with 0-1 MB of heap free and ended in GL
+ * out-of-memory: 384 MB were not enough. The kernel's memory (KERNEL_ARGS)
+ * was cut by 128 MB for it: its cache of the root image had slack (runs
+ * 82-83: 125-270 MB free, 3 reads of the root after the start). That is
+ * at the start: then the pool and the heap lend each other pieces as they
+ * need (pool_grow(), pool_recall()), except in an applet's small heap. */
+#define HEAP_KEPT (640UL << 20)
 #define HEAP_KEPT_SMALL (48UL << 20)
 static void pin_tls_pages(void);   /* before the arena is chosen: below */
 static void say_occupant(const char *what, void *addr, size_t len, Result rc);
@@ -102,6 +110,7 @@ void nx_thread_base_priority(Handle handle, s32 prio);   /* nx_host.c: the boost
 void nx_thread_register(Handle handle, s32 base);        /* nx_host.c: a thread made at that priority */
 void nx_thread_forget(Handle handle);                    /* nx_host.c: its handle is about to be closed */
 void nx_thread_working(Handle handle, int working);        /* nx_host.c: the host's work on a guest thread */
+void nx_thread_holding(Handle handle, int holding);        /* nx_host.c: the lock of the guest's memory */
 void nx_kernel_owner(char *out, size_t room);              /* nx_host.c: who holds the kernel's processor now */
 void nx_report_holds(void);   /* nx_host.c: who held the kernel's processor */
 #define AUDIO_PRIO 0x2D
@@ -350,8 +359,47 @@ static int set_page(size_t p, uint32_t src, uint8_t flags)
 	(*l)->flags[p % LEAF_PAGES] = flags;
 	return 0;
 }
-static uint8_t *pool;
+/*
+ * The pool is pieces of 16 MB taken from the heap with memalign(), as many as
+ * the heap has room for but what the host keeps (HEAP_KEPT). It grows by a
+ * piece while the guest is short and the heap has more than HEAP_LEND_ABOVE
+ * left after it, and gives back pieces it has wholly free when the heap is
+ * short (HEAP_RECALL_BELOW): the guest's memory and Mesa's buffers come out
+ * of one heap. A fixed share left one side out of memory while the other had
+ * hundreds of MB free (runs 81-85). Pool page src is in piece src / 4096.
+ */
+#define POOL_CHUNK (16UL << 20)
+#define POOL_CHUNK_PAGES (POOL_CHUNK / GX_PAGE)
+#define HEAP_LEND_ABOVE (224UL << 20)   /* run 87: 384 left the pool empty with 374 MB of heap free */
+#define HEAP_RECALL_BELOW (128UL << 20)
+/* And what is lent comes from the heap's top, which malloc has not reached:
+ * the only memory in one piece. Run 89 lent 10 pieces, and the heap's 234 MB
+ * free were 70,000 crumbs; Mesa's next texture had no room, the GL context
+ * was lost and the screen went black with the sound on. HEAP_TOP_KEPT of the
+ * top stays whole; under half of it, the pool gives back what it can. */
+#define HEAP_TOP_KEPT (128UL << 20)
+#define POOL_GROW_AT ((96UL << 20) / GX_PAGE)     /* grown while it has less free */
+#define POOL_KEEP_FREE ((64UL << 20) / GX_PAGE)   /* what a recall leaves it */
+static uint8_t **pool_chunks;
+static size_t pool_chunk_max, pool_chunks_now, pool_lent, pool_recalled;
+static size_t pool_lendable;   /* pages the heap could lend now, as last found */
+static size_t heap_given_to_shared;   /* see heap_give_to_shared() */
+static int pool_elastic;       /* not with HEAP_KEPT_SMALL */
 static struct gpool pages_of_pool;
+
+/* nx/bigheap.c: the region for the host's large allocations. */
+size_t bigheap_init(size_t size);
+void bigheap_check(void);
+void bigheap_usage(unsigned long *now_mb, unsigned long *peak_mb, unsigned long *size_mb,
+		   unsigned long *count, unsigned long *fell);
+void *__real_memalign(size_t a, size_t n);
+#define BIGHEAP_SIZE (192UL << 20)   /* out of HEAP_KEPT */
+
+static inline uint8_t *pool_addr(size_t src)
+{
+	return pool_chunks[src / POOL_CHUNK_PAGES] + src % POOL_CHUNK_PAGES * GX_PAGE;
+}
+static uint32_t *pool_owner;   /* see pool_complaint() */
 static Handle self;
 
 /*
@@ -429,30 +477,70 @@ static void find_spans(void)
 	}
 }
 
-/* Keeps the window of at most len bytes with the most free addresses. */
+/* Places of 32 GB, aligned and free (gmem.c's slots): what an allocator that
+ * asks for 32 GB in one piece needs, Widevine's among them, which asks late
+ * and fails for good if there is none left. */
+#define PLACE (32UL << 30)
+
+/* The places of [start, start + len) that lie whole in one free run. */
+static int places_in(u64 start, u64 len)
+{
+	int n = 0;
+
+	for (u64 a = (start + PLACE - 1) & ~(PLACE - 1); a + PLACE <= start + len; a += PLACE)
+		for (int k = 0; k < span_count; k++)
+			if (spans[k].start <= a && spans[k].end >= a + PLACE) {
+				n++;
+				break;
+			}
+	return n;
+}
+
+static u64 free_in(u64 start, u64 len)
+{
+	u64 total = 0;
+
+	for (int k = 0; k < span_count; k++) {
+		u64 from = spans[k].start > start ? spans[k].start : start;
+		u64 to = spans[k].end < start + len ? spans[k].end : start + len;
+
+		if (to > from)
+			total += to - from;
+	}
+	return total;
+}
+
+/* Keeps the window of at most len bytes with the most whole places of 32 GB
+ * (a hole of a page costs one, and the kernel's pages of thread-local
+ * storage land anywhere), then the most free addresses. It starts at a free
+ * run or at a place. */
 static void choose_window(u64 len)
 {
-	u64 best = 0, best_start = 0, total = 0;
-	int kept = 0;
+	u64 best_free = 0, best_start = 0, total = 0;
+	int best_places = -1, kept = 0, places;
 
 	for (int i = 0; i < span_count; i++) {
-		u64 free_bytes = 0;
+		/* The run's start, then each place in it. */
+		for (u64 start = spans[i].start; start < spans[i].end;
+		     start = (start + PLACE) & ~(PLACE - 1)) {
+			u64 free_bytes = free_in(start, len);
 
-		for (int k = i; k < span_count && spans[k].start < spans[i].start + len; k++)
-			free_bytes += (spans[k].end < spans[i].start + len ? spans[k].end
-									   : spans[i].start + len) -
-				      spans[k].start;
-		if (free_bytes > best) {
-			best = free_bytes;
-			best_start = spans[i].start;
+			places = places_in(start, len);
+			if (places > best_places || (places == best_places && free_bytes > best_free)) {
+				best_places = places;
+				best_free = free_bytes;
+				best_start = start;
+			}
 		}
 	}
 	window_start = best_start;
 	window_end = best_start;
 	for (int i = 0; i < span_count; i++) {
-		if (spans[i].start < best_start || spans[i].start >= best_start + len)
+		if (spans[i].end <= best_start || spans[i].start >= best_start + len)
 			continue;
 		spans[kept] = spans[i];
+		if (spans[kept].start < best_start)
+			spans[kept].start = best_start;
 		if (spans[kept].end > best_start + len)
 			spans[kept].end = best_start + len;
 		window_end = spans[kept].end;
@@ -460,9 +548,9 @@ static void choose_window(u64 len)
 		kept++;
 	}
 	span_count = kept;
-	host_log("gx: %lu GB of addresses free in %d runs, between %#lx and %#lx\n",
+	host_log("gx: %lu GB of addresses free in %d runs, between %#lx and %#lx, %d whole places of 32 GB\n",
 		 (unsigned long)(total >> 30), span_count, (unsigned long)window_start,
-		 (unsigned long)window_end);
+		 (unsigned long)window_end, places_in(window_start, window_end - window_start));
 }
 
 /* The holes are what lies between the free runs of the window. */
@@ -475,9 +563,12 @@ int host_reserved_hole(int index, void **addr, size_t *len)
 	return 1;
 }
 
+static size_t heap_room(void);   /* below, with host_memory_low() */
+
 void *host_reserve(size_t *len)
 {
-	size_t size = 0, kept = HEAP_KEPT;
+	extern char *fake_heap_start, *fake_heap_end;
+	size_t kept = HEAP_KEPT;
 	void *addr;
 
 	pin_tls_pages();
@@ -495,42 +586,86 @@ void *host_reserve(size_t *len)
 	arena = addr;
 	leaves = calloc(*len / GX_PAGE / LEAF_PAGES + 1, sizeof(*leaves));
 
-	/* The pool is all the heap but what the host keeps for itself. */
-	while (!pool) {
-		for (size = 3072UL << 20; size >= (32UL << 20); size -= 16UL << 20) {
-			void *probe = memalign(GX_PAGE, size + kept);
-
-			if (probe) {
-				free(probe);
-				break;
-			}
-		}
-		if (size < POOL_WORTH_IT && kept != HEAP_KEPT_SMALL) {
-			kept = HEAP_KEPT_SMALL;
-			continue;
-		}
-		if (size < (32UL << 20))
-			break;
-		pool = memalign(GX_PAGE, size);
-		if (!pool)
-			break;
-	}
-	if (!leaves || !pool) {
+	/* The pool is all the heap but what the host keeps for itself, in
+	 * pieces: see pool_grow(). */
+	if (heap_room() < kept + POOL_WORTH_IT)
+		kept = HEAP_KEPT_SMALL;
+	pool_elastic = kept == HEAP_KEPT;
+	/* The host's large allocations have a region of their own, part of
+	 * what it keeps (nx/bigheap.c). */
+	if (pool_elastic)
+		kept -= bigheap_init(BIGHEAP_SIZE);
+	pool_chunk_max = (size_t)(fake_heap_end - fake_heap_start) / POOL_CHUNK + 1;
+	pool_chunks = calloc(pool_chunk_max, sizeof(*pool_chunks));
+	if (!leaves || !pool_chunks || gpool_init_chunks(&pages_of_pool, pool_chunk_max, POOL_CHUNK_PAGES)) {
 		host_log("gx: not enough memory for the guest\n");
 		return NULL;
 	}
-	if (gpool_init(&pages_of_pool, size / GX_PAGE))
+	pool_owner = calloc(pool_chunk_max * POOL_CHUNK_PAGES, sizeof(*pool_owner));
+	for (size_t c = 0; c < pool_chunk_max && heap_room() >= kept + POOL_CHUNK; c++) {
+		if (!(pool_chunks[c] = __real_memalign(GX_PAGE, POOL_CHUNK)))
+			break;
+		gpool_add(&pages_of_pool, c);
+		pool_chunks_now++;
+	}
+	if (pool_chunks_now * POOL_CHUNK < (32UL << 20)) {
+		host_log("gx: not enough memory for the guest\n");
 		return NULL;
+	}
 	self = envGetOwnProcessHandle();
-	host_log("gx: %lu MB for the guest, %lu MB for shared memory\n",
-		 (unsigned long)(size >> 20), (unsigned long)(shared_budget >> 20));
+	host_log("gx: %lu MB for the guest, %lu MB for shared memory; the host's heap: %lu MB free\n",
+		 (unsigned long)(pool_chunks_now * POOL_CHUNK >> 20), (unsigned long)(shared_budget >> 20),
+		 (unsigned long)(heap_room() >> 20));
 	return addr;
 }
 
 static size_t page_of(void *addr) { return ((uint8_t *)addr - arena) / GX_PAGE; }
 
+/*
+ * Which arena page each pool page is mapped at (+1; 0: none), to catch the
+ * pool's record going wrong: run 71 died zeroing a pool page that the pool
+ * held free and the kernel held locked, the source of a mapping still there.
+ * A page found so is said (with what each side holds of it), kept out of the
+ * pool for good, and another taken: a leak of a page instead of the process.
+ */
+static int pool_said;
+
+static void pool_complaint(const char *what, size_t src, size_t arena_page)
+{
+	if (pool_said++ >= 8)
+		return;
+	host_log("gx: pool: %s: pool page %#lx, arena page %#lx (the host's flags %#x, gmem's state %#x, "
+		 "src there %#x), recorded owner %#x\n", what, (unsigned long)src, (unsigned long)arena_page,
+		 flags_at(arena_page), gmem_page_state((u64)(arena + arena_page * GX_PAGE)), src_at(arena_page),
+		 pool_owner ? pool_owner[src] : 0);
+	sync_log();
+}
+
 static size_t pool_take(size_t n, size_t *first) { return gpool_take(&pages_of_pool, n, first); }
-static void pool_give(size_t first, size_t n) { gpool_give(&pages_of_pool, first, n); }
+static void pool_give(size_t first, size_t n)
+{
+	for (size_t i = 0; pool_owner && i < n; i++)
+		pool_owner[first + i] = 0;
+	gpool_give(&pages_of_pool, first, n);
+}
+
+/* Whether the kernel has pool pages [src, src + n) as plain heap, free to
+ * be written: not the locked source of a mapping. */
+static int pool_pages_free(size_t src, size_t n)
+{
+	u64 addr = (u64)pool_addr(src), end = addr + n * GX_PAGE;
+
+	while (addr < end) {
+		MemoryInfo info = { 0 };
+		u32 page_info;
+
+		if (R_FAILED(svcQueryMemory(&info, &page_info, addr)) || !info.size ||
+		    (info.attr & MemAttr_IsBorrowed) || info.perm != Perm_Rw)
+			return 0;
+		addr = info.addr + info.size;
+	}
+	return 1;
+}
 
 /* The pages from p on that share flags and are backed by consecutive pool
  * pages, n at most: what one call to the kernel can cover. */
@@ -539,10 +674,12 @@ static size_t run_of(size_t p, size_t n)
 	size_t run = 1;
 
 	while (run < n && flags_at(p + run) == flags_at(p) &&
-	       src_at(p + run) == src_at(p) + run)
+	       src_at(p + run) == src_at(p) + run && (src_at(p) + run) % POOL_CHUNK_PAGES)
 		run++;
 	return run;
 }
+
+static volatile unsigned long kernel_blocks;   /* the kernel's records, counted below */
 
 static int unmap_pages(size_t p, size_t n)
 {
@@ -557,18 +694,36 @@ static int unmap_pages(size_t p, size_t n)
 		}
 		run = run_of(p, n);
 		rc = svcUnmapProcessCodeMemory(self, (u64)(arena + p * GX_PAGE),
-					       (u64)(pool + (u64)src_at(p) * GX_PAGE),
+					       (u64)pool_addr(src_at(p)),
 					       run * GX_PAGE);
 		if (R_FAILED(rc)) {
 			host_log("gx: unmap of %p failed (%#x)\n", arena + p * GX_PAGE, rc);
 			return -1;
 		}
+		for (size_t i = 0; pool_owner && i < run; i++)
+			if (pool_owner[src_at(p) + i] != p + i + 1)
+				pool_complaint("given back by another arena page", src_at(p) + i, p + i);
 		pool_give(src_at(p), run);
 		set_flags(p, run, 0);
+		/* A run taken out of the middle of a block leaves the kernel
+		 * two blocks and a gap: counted as the commits are, until the
+		 * next count (report_kernel_use()). */
+		kernel_blocks += 2;
 		p += run;
 		n -= run;
 	}
 	return 0;
+}
+
+/* A few words of a page, folded: enough to tell that it changed. */
+static u64 page_signature(u64 addr)
+{
+	const volatile u64 *w = (const volatile u64 *)addr;
+	u64 sig = 0;
+
+	for (int i = 0; i < 8; i++)
+		sig = (sig << 7 | sig >> 57) ^ w[i] ^ w[256 + i] ^ w[504 + i];
+	return sig;
 }
 
 static int set_protection(size_t p, size_t n, int prot)
@@ -582,7 +737,7 @@ static int set_protection(size_t p, size_t n, int prot)
 	while (n) {
 		size_t run = run_of(p, n);
 		u64 addr = (u64)(arena + p * GX_PAGE), len = run * GX_PAGE;
-		u64 src = (u64)(pool + (u64)src_at(p) * GX_PAGE);
+		u64 src = (u64)pool_addr(src_at(p));
 		Result rc;
 
 		if (!(flags_at(p) & PG_MAPPED))
@@ -598,16 +753,53 @@ static int set_protection(size_t p, size_t n, int prot)
 			if (R_SUCCEEDED(rc))
 				set_flags(p, run, PG_MAPPED | PG_DATA | code);
 		} else {
-			/* Data to code: only a fresh mapping is code again. */
+			/* Data to code: only a fresh mapping is code again
+			 * (AliasCodeData has lost the kernel's mark of code).
+			 * Each page's signature is read before and after: runs
+			 * 72 and 75 ran into compiled code that was not what V8
+			 * wrote, and this is where a page is not there for a
+			 * while. */
+			u64 before[64], held[64];
+			uint8_t was = flags_at(p) & PG_PERM;
+			size_t checked = (prot & GX_PROT_READ) && (was == P_RW || was == P_R) ? (run < 64 ? run : 64) : 0;
+
+			for (size_t i = 0; i < checked; i++)
+				before[i] = page_signature(addr + i * GX_PAGE);
 			rc = svcUnmapProcessCodeMemory(self, addr, src, len);
+			/* Unmapped, the pages are the pool's again and nobody else's:
+			 * what they hold now is what is to be code. */
+			for (size_t i = 0; R_SUCCEEDED(rc) && i < checked; i++)
+				held[i] = page_signature(src + i * GX_PAGE);
 			if (R_SUCCEEDED(rc))
 				rc = svcMapProcessCodeMemory(self, addr, src, len);
 			if (R_SUCCEEDED(rc)) {
 				set_flags(p, run, PG_MAPPED | P_FRESH);
 				rc = svcSetProcessMemoryPermission(self, addr, len, perm);
 			}
-			if (R_SUCCEEDED(rc))
+			if (R_SUCCEEDED(rc)) {
 				set_flags(p, run, PG_MAPPED | code);
+				for (size_t i = 0; i < checked; i++) {
+					u64 after = page_signature(addr + i * GX_PAGE);
+					static int raced, lost;
+
+					if (held[i] != before[i])
+						raced++;   /* written by another thread meanwhile */
+					if (after != held[i] && lost++ < 4) {
+						const volatile u32 *w = (const volatile u32 *)(addr + i * GX_PAGE);
+						unsigned zero = 0;
+
+						for (int k = 0; k < GX_PAGE / 4; k++)
+							zero += !w[k];
+						host_log("gx: compiled code: page %#lx LOST when made code again: %#lx "
+							 "in the pool, %#lx after, %u of %u words zero after (pool page "
+							 "%#x; %d pages written meanwhile so far)\n",
+							 (unsigned long)(addr + i * GX_PAGE), (unsigned long)held[i],
+							 (unsigned long)after, zero, (unsigned)(GX_PAGE / 4),
+							 src_at(p + i), raced);
+						sync_log();
+					}
+				}
+			}
 		}
 		if (R_FAILED(rc)) {
 			host_log("gx: protection %d of %p+%#lx failed (%#x)\n", prot,
@@ -634,9 +826,137 @@ struct kernel_use {
 	/* The guest's, by size (up to 16 KB, 256 KB, 2 MB, and above) and by
 	 * what may be done with them (nothing, read, write, run). */
 	unsigned long sizes[4], perms[4];
+	/* And the small ones (up to 16 KB) by what gmem holds of their first
+	 * page: compiled code (writable and executable by turns), other code,
+	 * data with access, data without, and the rest (shared, images). */
+	unsigned long small[5];
 };
 
 static void count_kernel_use(struct kernel_use *u);
+
+/* What the heap could lend the pool now, in pages: pieces it has room for
+ * past HEAP_LEND_ABOVE, as many as the pool has places for. */
+/* The heap's top that malloc has not taken yet: in one piece. */
+static size_t heap_top_room(void)
+{
+	extern char *fake_heap_end;
+	char *brk = sbrk(0);
+
+	return brk && brk < fake_heap_end ? (size_t)(fake_heap_end - brk) : 0;
+}
+
+static size_t lendable(void)
+{
+	size_t room = pool_elastic ? heap_room() : 0, top = pool_elastic ? heap_top_room() : 0;
+	size_t pieces = room > HEAP_LEND_ABOVE ? (room - HEAP_LEND_ABOVE) / POOL_CHUNK : 0;
+	size_t top_pieces = top > HEAP_TOP_KEPT ? (top - HEAP_TOP_KEPT) / POOL_CHUNK : 0;
+
+	if (pieces > top_pieces)
+		pieces = top_pieces;
+
+	if (pieces > pool_chunk_max - pool_chunks_now)
+		pieces = pool_chunk_max - pool_chunks_now;
+	return pieces * POOL_CHUNK_PAGES;
+}
+
+/* mem_lock in hand: pieces from the heap until the pool has want pages free,
+ * if the heap can spare them. Not tried again for 100 ms after the heap
+ * could not (finding its room walks malloc's lists). */
+static void pool_grow(size_t want)
+{
+	static u64 refused_at;
+
+	if (pages_of_pool.free >= want || !pool_elastic)
+		return;
+	if (refused_at && armGetSystemTick() - refused_at < armNsToTicks(100000000ULL))
+		return;
+	while (pages_of_pool.free < want) {
+		size_t c = 0;
+		uint8_t *piece;
+
+		while (c < pool_chunk_max && !gpool_chunk_absent(&pages_of_pool, c))
+			c++;
+		if (c == pool_chunk_max || !lendable() || !(piece = __real_memalign(GX_PAGE, POOL_CHUNK))) {
+			refused_at = armGetSystemTick();
+			break;
+		}
+		pool_chunks[c] = piece;
+		gpool_add(&pages_of_pool, c);
+		pool_chunks_now++;
+		pool_lent++;
+	}
+	pool_lendable = lendable();
+}
+
+/* mem_lock in hand: pieces of the pool it has wholly free back to the heap
+ * while the heap is short, the pool keeping POOL_KEEP_FREE. */
+static void heap_take_back(void);
+
+static void pool_recall(void)
+{
+	size_t room = pool_elastic ? heap_room() : HEAP_RECALL_BELOW;
+	size_t top = pool_elastic ? heap_top_room() : HEAP_TOP_KEPT;
+
+	if ((room < HEAP_RECALL_BELOW || top < HEAP_TOP_KEPT / 2) && heap_given_to_shared) {
+		heap_take_back();
+		room = heap_room();
+		top = heap_top_room();
+	}
+
+	for (size_t c = pool_chunk_max; c-- > 0;) {
+		if ((room >= HEAP_RECALL_BELOW && top >= HEAP_TOP_KEPT / 2) ||
+		    pages_of_pool.free < POOL_KEEP_FREE + POOL_CHUNK_PAGES)
+			break;
+		if (!gpool_chunk_free(&pages_of_pool, c) || !pool_pages_free(c * POOL_CHUNK_PAGES, POOL_CHUNK_PAGES) ||
+		    gpool_remove(&pages_of_pool, c))
+			continue;
+		free(pool_chunks[c]);
+		pool_chunks[c] = NULL;
+		pool_chunks_now--;
+		pool_recalled++;
+		room += POOL_CHUNK;
+		top = heap_top_room();   /* larger if the piece was at the top */
+		if (top < HEAP_TOP_KEPT / 2)
+			top += POOL_CHUNK;   /* a whole piece free inside the heap does as well */
+	}
+	pool_lendable = lendable();
+}
+
+/* Every 30 s: how the pool's free pages lie. Each run of pool pages mapped
+ * costs the kernel records on the heap's side too (3,400-4,100 in run 91,
+ * more than the guest's own): the more the pool is cut up, the more. */
+static void report_pool_pieces(void)
+{
+	size_t runs = 0, longest = 0, whole = 0, partial = 0;
+
+	mutexLock(&mem_lock);
+	for (size_t p = 0; p < pages_of_pool.pages;) {
+		size_t q = p;
+
+		if (pages_of_pool.used[p]) {
+			p++;
+			continue;
+		}
+		while (q < pages_of_pool.pages && !pages_of_pool.used[q] && (q == p || q % POOL_CHUNK_PAGES))
+			q++;
+		runs++;
+		if (q - p > longest)
+			longest = q - p;
+		p = q;
+	}
+	for (size_t c = 0; c < pool_chunk_max; c++) {
+		if (gpool_chunk_absent(&pages_of_pool, c))
+			continue;
+		if (gpool_chunk_free(&pages_of_pool, c))
+			whole++;
+		else
+			partial++;
+	}
+	mutexUnlock(&mem_lock);
+	host_log("gx: pool: %lu MB free in %lu runs, the longest %lu KB; pieces of 16 MB: %lu all free, %lu in use\n",
+		 (unsigned long)(pages_of_pool.free >> 8), (unsigned long)runs, (unsigned long)(longest * 4),
+		 (unsigned long)whole, (unsigned long)partial);
+}
 
 int host_commit(void *addr, size_t len, int prot)
 {
@@ -665,6 +985,7 @@ int host_commit(void *addr, size_t len, int prot)
 		}
 	}
 	mutexLock(&mem_lock);
+	pool_grow(n + POOL_GROW_AT);
 	if (n > pages_of_pool.free) {
 		host_log("gx: out of guest memory (%lu KB asked, %lu KB left)\n",
 			 (unsigned long)(len >> 10), (unsigned long)(pages_of_pool.free * 4));
@@ -673,11 +994,33 @@ int host_commit(void *addr, size_t len, int prot)
 	while (!ret && done < n) {
 		size_t src = 0, run = pool_take(n - done, &src);
 		Result rc;
+		int bad = 0;
 
+		for (size_t i = 0; pool_owner && i < run; i++)
+			if (pool_owner[src + i]) {
+				pool_complaint("taken while mapped", src + i, pool_owner[src + i] - 1);
+				bad = 1;
+			}
+		if (!bad && run && !pool_pages_free(src, run)) {
+			pool_complaint("taken while the kernel holds it", src, first + done);
+			bad = 1;
+		}
+		if (bad) {
+			/* Out of the pool for good, one page at a time: the
+			 * pages that are fine go back. */
+			for (size_t i = 0; i < run; i++)
+				if (!(pool_owner && pool_owner[src + i]) && pool_pages_free(src + i, 1))
+					pool_give(src + i, 1);
+			if (!run || pages_of_pool.free < n - done) {
+				ret = -1;
+				break;
+			}
+			continue;
+		}
 		/* The pool is ordinary memory until it is mapped: zero it here. */
-		memset(pool + src * GX_PAGE, 0, run * GX_PAGE);
+		memset(pool_addr(src), 0, run * GX_PAGE);
 		rc = svcMapProcessCodeMemory(self, (u64)addr + done * GX_PAGE,
-					     (u64)(pool + src * GX_PAGE), run * GX_PAGE);
+					     (u64)pool_addr(src), run * GX_PAGE);
 		if (R_FAILED(rc)) {
 			say_occupant("mapping guest memory", (uint8_t *)addr + done * GX_PAGE, run * GX_PAGE, rc);
 			pool_give(src, run);
@@ -686,6 +1029,8 @@ int host_commit(void *addr, size_t len, int prot)
 		}
 		for (size_t i = 0; i < run; i++) {
 			set_page(first + done + i, src + i, PG_MAPPED | P_FRESH);
+			if (pool_owner)
+				pool_owner[src + i] = first + done + i + 1;
 		}
 		/* Two more records for the kernel, until they are next counted:
 		 * the guard at the top looks at this number. */
@@ -733,6 +1078,64 @@ static Handle shared_handles[MAX_SHARED_HANDLES];
  * system uses some: Chromium alone makes fifty small ones. */
 size_t host_shared_chunk(void) { return 16UL << 20; }
 
+/*
+ * Shared memory comes out of what the process has not given its heap, a fixed
+ * SHARED_BUDGET at the start: run 87 had all of it in 25 pieces while Netflix
+ * played, with 374 MB of heap free, and the next file mapped shared had all
+ * its mappings at one address (gmem.c), which Chromium's SharedMemoryTracker
+ * ends the process for. So the heap's top goes back to the system for it,
+ * when malloc has not reached there and the heap keeps HEAP_LEND_ABOVE, as it
+ * does for the pool; it comes back to the heap when the heap is short
+ * (heap_take_back(), with pool_recall()). mem_lock in hand.
+ */
+static int heap_give_to_shared(size_t len)
+{
+	extern char *fake_heap_end;
+	u64 region = 0;
+	int ok = 0;
+
+	len = (len + 0x1fffff) & ~(size_t)0x1fffff;
+	if (!pool_elastic || heap_room() < HEAP_LEND_ABOVE + len || heap_top_room() < HEAP_TOP_KEPT + len ||
+	    R_FAILED(svcGetInfo(&region, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0)))
+		return 0;
+	__malloc_lock(_REENT);
+	{
+		char *brk = sbrk(0);
+		void *base;
+
+		if (brk && (u64)brk + len <= (u64)fake_heap_end && !(((u64)fake_heap_end - region) & 0x1fffff) &&
+		    R_SUCCEEDED(svcSetHeapSize(&base, (u64)fake_heap_end - region - len))) {
+			fake_heap_end -= len;
+			heap_given_to_shared += len;
+			ok = 1;
+		}
+	}
+	__malloc_unlock(_REENT);
+	return ok;
+}
+
+/* What heap_give_to_shared() gave, back to the heap while it is short, if the
+ * system has it (shared memory let go of). mem_lock in hand. */
+static void heap_take_back(void)
+{
+	extern char *fake_heap_end;
+	u64 region = 0;
+
+	if (!heap_given_to_shared || R_FAILED(svcGetInfo(&region, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0)))
+		return;
+	__malloc_lock(_REENT);
+	while (heap_given_to_shared) {
+		size_t len = heap_given_to_shared < POOL_CHUNK ? heap_given_to_shared : POOL_CHUNK;
+		void *base;
+
+		if (R_FAILED(svcSetHeapSize(&base, (u64)fake_heap_end - region + len)))
+			break;
+		fake_heap_end += len;
+		heap_given_to_shared -= len;
+	}
+	__malloc_unlock(_REENT);
+}
+
 int host_shared_new(size_t len)
 {
 	int slot = -1;
@@ -746,6 +1149,10 @@ int host_shared_new(size_t len)
 	if (slot >= 0) {
 		Result rc = svcCreateSharedMemory(&shared_handles[slot], len, Perm_Rw, Perm_Rw);
 
+		/* The process's memory is all given out: the heap's top, if
+		 * nothing is there, makes room. */
+		if (rc == 0x10801 && heap_give_to_shared(len))
+			rc = svcCreateSharedMemory(&shared_handles[slot], len, Perm_Rw, Perm_Rw);
 		if (R_FAILED(rc)) {
 			host_log("gx: no shared memory of %lu KB (%#x)\n", (unsigned long)(len >> 10), rc);
 			shared_handles[slot] = 0;
@@ -1000,6 +1407,11 @@ static void bury_threads(void)
 	}
 }
 
+/* The cores the loader lets this process have: 0-2 with the stock
+ * capabilities, 0-3 with highest_cpu_id 3 in hbl.json (build-hbl.sh); the
+ * fourth is the system's, shared with its services. Read at the start. */
+static u32 core_mask = 0x7;
+static int core_count = 3;
 static int next_core;
 
 /* Every thread of the process, by its handle: when everything stops, where
@@ -1073,6 +1485,46 @@ void host_thread_named(uint64_t thread, const char *name)
 
 void host_work_begin(void) { nx_thread_working(threadGetCurHandle(), 1); }
 void host_work_end(void) { nx_thread_working(threadGetCurHandle(), 0); }
+void host_hold_begin(int turn) { nx_thread_holding(threadGetCurHandle(), turn ? 2 : 1); }
+/* The pool's free pages and what the heap could lend it: gmem gives back
+ * what the guest let go of when that runs low. */
+uint64_t host_free_pages(void)
+{
+	uint64_t n;
+
+	mutexLock(&mem_lock);
+	pool_grow(POOL_GROW_AT);
+	n = pages_of_pool.free + pool_lendable;
+	mutexUnlock(&mem_lock);
+	return n;
+}
+
+/* Short of memory: the pool under 160 MB (the guest's turn to die: run
+ * 70), or the host's own heap under 96 MB (Mesa's: runs 81 and 83). Both
+ * numbers are what the report prints. */
+/* The heap's room: what malloc holds free, and what it has not asked the
+ * heap for yet (newlib grows it by sbrk() and gives it back; mallinfo()
+ * counts only what it holds: run 85 said "1 MB free" of 640). */
+static size_t heap_room(void)
+{
+	extern char *fake_heap_end;
+	char *brk = sbrk(0);
+
+	return (size_t)mallinfo().fordblks + (brk && brk < fake_heap_end ? (size_t)(fake_heap_end - brk) : 0);
+}
+
+int host_memory_low(unsigned *pool_mb, unsigned *heap_mb)
+{
+	/* Once a second (cdp.c): the heap gets back what the pool can spare. */
+	mutexLock(&mem_lock);
+	pool_recall();
+	*pool_mb = (unsigned)((pages_of_pool.free + pool_lendable) >> 8);
+	mutexUnlock(&mem_lock);
+	/* What Mesa needs is the heap in one piece (run 89). */
+	*heap_mb = (unsigned)(heap_top_room() >> 20);
+	return *pool_mb < 160 || *heap_mb < 64;
+}
+void host_hold_end(void) { nx_thread_holding(threadGetCurHandle(), 0); }
 
 void host_thread_drawing(void)
 {
@@ -1235,6 +1687,9 @@ static void describe_thread(size_t which, char *out, size_t room)
 static void sample_hitch(u64 now)
 {
 	int running = 0;
+
+	if (!gx_diag)
+		return;   /* its lines are diagnostics, and sampling has a cost */
 	u64 last = gl_last_swap ? armTicksToNs(gl_last_swap) : 0;
 	size_t used = 0;
 
@@ -1382,7 +1837,7 @@ static void thread_start(void *p)
 static int start_thread(void (*fn)(void *), void *arg, size_t stack)
 {
 	struct start *s = malloc(sizeof(*s));   /* lives as long as the thread */
-	int core = __atomic_fetch_add(&next_core, 1, __ATOMIC_RELAXED) % 3;
+	int core = __atomic_fetch_add(&next_core, 1, __ATOMIC_RELAXED) % core_count;
 	Result rc;
 
 	if (!s)
@@ -1398,7 +1853,7 @@ static int start_thread(void (*fn)(void *), void *arg, size_t stack)
 		 * frames a second with no thread above 40% of a processor). */
 		/* A core of their own for the video's threads was tried (run
 		 * 42): no change, they were waiting for the kernel, not a core. */
-		svcSetThreadCoreMask(s->thread.handle, core, 0x7);
+		svcSetThreadCoreMask(s->thread.handle, core, core_mask);
 		know_thread(s->thread.handle, "ours");
 		nx_thread_register(s->thread.handle, GUEST_PRIO);
 		rc = threadStart(&s->thread);
@@ -1771,8 +2226,8 @@ static EGLBoolean gl_make_current(EGLDisplay dpy, EGLSurface draw, EGLSurface re
 		 * compiled programs, and the video's shaders, ~130, are compiled
 		 * again at every run, a second of this thread at the first video.
 		 * A Mesa with its disk cache would mend that.) */
-		host_log("gx: gl: %s, %s\n", (const char *)glGetString(GL_RENDERER),
-			 (const char *)glGetString(GL_VERSION));
+		host_log("gx: gl: %s, %s; the host's heap: %lu MB free\n", (const char *)glGetString(GL_RENDERER),
+			 (const char *)glGetString(GL_VERSION), (unsigned long)(heap_room() >> 20));
 	}
 	return ret;
 }
@@ -1906,7 +2361,7 @@ static long gx_audio_open(long rate, long channels)
 		if (R_SUCCEEDED(rc))
 			rc = threadCreate(&thread, audio_feed, NULL, NULL, 0x8000, 0x2B, -2);
 		if (R_SUCCEEDED(rc)) {
-			svcSetThreadCoreMask(thread.handle, -3, 0x7);
+			svcSetThreadCoreMask(thread.handle, -3, core_mask);
 			know_thread(thread.handle, "audio");
 			rc = threadStart(&thread);
 		}
@@ -2130,12 +2585,81 @@ static void report_address(const char *label, uint64_t addr)
 /* Called by the exception entry (nx/exception.S) for memory that refused a
  * jump or an access, on the stack of the thread it happened to: returns
  * whether the thread is to try again. */
-int gx_nx_fault(u64 addr, int exec, u32 esr)
+/* What is at a page of compiled code the CPU would not run: the words around
+ * addr, how much of its page is zeroes, and the pool page behind it. Run 72:
+ * an instruction the CPU does not know (ESR class 0), in a page every side
+ * holds executable: the code lost (zeroes) or never what it should be. */
+static void report_code_at(u64 addr)
+{
+	MemoryInfo info = { 0 };
+	u32 page_info;
+	size_t p = page_of((void *)addr);
+
+	if (gmem_page_state(addr) < 0 || R_FAILED(svcQueryMemory(&info, &page_info, addr)) || !(info.perm & Perm_R))
+		return;   /* outside the arena (the host's), or not to be read */
+	{
+		const u32 *w = (const u32 *)((addr & ~3UL) - 64);
+		const u32 *page = (const u32 *)(addr & ~(u64)(GX_PAGE - 1));
+		unsigned zero = 0;
+		char words[16 * 12];
+		int used;
+
+		for (int i = 0; i < GX_PAGE / 4; i++)
+			zero += !page[i];
+		/* 32 words around it, all of this page: the next may not be
+		 * there, and a report that faults is lost. Run 84: the first
+		 * four words of the page were zero, the rest code. */
+		if ((u64)w < (u64)page)
+			w = page;
+		if ((u64)w + 128 > (u64)page + GX_PAGE)
+			w = page + GX_PAGE / 4 - 32;
+		host_log("  code at %#lx (%u of %u words of the page are zero; pool page %#x, owner %#x, arena page "
+			 "%#lx):\n", (unsigned long)(addr & ~3UL), zero, (unsigned)(GX_PAGE / 4), src_at(p),
+			 pool_owner ? pool_owner[src_at(p)] : 0, (unsigned long)p);
+		for (int line = 0; line < 2; line++) {
+			used = 0;
+			for (int i = line * 16; i < line * 16 + 16; i++)
+				used += snprintf(words + used, sizeof(words) - used,
+						 (u64)&w[i] == (addr & ~3UL) ? " [%08x]" : " %08x", w[i]);
+			host_log("    %#lx:%s\n", (unsigned long)&w[line * 16], words);
+		}
+	}
+}
+
+int gx_nx_fault(u64 addr, int exec, u32 esr, u64 pc, u64 lr)
 {
 	static int said, retried;
 	static u64 last_addr;
 	static int same;
-	int fixed = gmem_fault(addr, exec);
+	static const char *const names[] = { "a read", "a write", "a jump" };
+	/* What the access was: a jump, or by the syndrome of a data abort
+	 * (class 0x24) a write (WnR, bit 6) or a read; a write when the
+	 * class says nothing (ThreadExceptionDesc_Other with some other). */
+	int access = exec ? GX_FAULT_EXEC : (esr >> 26) == 0x24 && !(esr & 0x40) ? GX_FAULT_READ : GX_FAULT_WRITE;
+	int fixed;
+
+	/* An instruction the CPU does not know (class 0) where the kernel
+	 * allows the jump already: nothing to turn around, for ever. */
+	if (exec && !(esr >> 26)) {
+		MemoryInfo info = { 0 };
+		u32 page_info;
+
+		if (R_SUCCEEDED(svcQueryMemory(&info, &page_info, addr)) && (info.perm & Perm_X)) {
+			static int told;
+
+			if (!__atomic_fetch_add(&told, 1, __ATOMIC_SEQ_CST)) {
+				host_log("gx: compiled code: at %#lx an instruction the CPU does not know (esr %#x), "
+					 "page state %#x, the host's flags %#x, for the kernel permission %#x\n",
+					 (unsigned long)addr, esr, gmem_page_state(addr),
+					 flags_at(page_of((void *)addr)), info.perm);
+				report_code_at(addr);
+				gmem_report_turns(addr);
+				sync_log();
+			}
+			return 0;
+		}
+	}
+	fixed = gmem_fault(addr, access, pc, lr);
 
 	if (!fixed) {
 		/* Not turned around: another thread may have done it between
@@ -2156,19 +2680,61 @@ int gx_nx_fault(u64 addr, int exec, u32 esr)
 		 * the alignment or the address itself would come back the same,
 		 * for ever, with the counters above shared among threads. */
 		if ((esr & 0x3c) == 0x0c && same < 16 && R_SUCCEEDED(svcQueryMemory(&info, &page_info, addr)) &&
-		    (info.perm & (exec ? Perm_X : Perm_W))) {
+		    (info.perm & (exec ? Perm_X : access == GX_FAULT_WRITE ? Perm_W : Perm_R))) {
 			if (retried < 4 && __atomic_fetch_add(&retried, 1, __ATOMIC_SEQ_CST) < 4) {
 				host_log("gx: compiled code: %s at %#lx was refused, and is allowed now: tried again\n",
-					 exec ? "a jump" : "a write", (unsigned long)addr);
+					 names[access], (unsigned long)addr);
 				sync_log();
 			}
 			fixed = 1;
 		}
 	}
 
+	/* Turned around, and back at the same address over and over: the
+	 * fault is not about what gmem_fault() changes (run 68: a thread went
+	 * round 640,000 times a second, "made executable" each time, and the
+	 * page never loaded). Said once, with what each side holds of the
+	 * page, and the thread goes to the crash report instead of round. */
+	if (fixed) {
+		static u64 loop_addr, loop_since;
+		static unsigned loop_count;
+		static int loop_said, loop_access;
+		u64 now = armGetSystemTick();
+
+		/* The same kind of access, within a tenth of a second: a turn
+		 * holds the lock 0.1 ms and more, so a thousand of them at one
+		 * address that are legitimate (V8 patching a table, and a
+		 * thread running it, by turns) take longer than that, while
+		 * run 68's went round 640,000 times a second. */
+		if (addr == loop_addr && access == loop_access && now - loop_since <= armNsToTicks(100000000ULL)) {
+			loop_count++;
+		} else {
+			loop_addr = addr;
+			loop_access = access;
+			loop_since = now;
+			loop_count = 0;
+		}
+		if (loop_count >= 1000) {
+			if (!__atomic_fetch_add(&loop_said, 1, __ATOMIC_SEQ_CST)) {
+				MemoryInfo info = { 0 };
+				u32 page_info;
+
+				svcQueryMemory(&info, &page_info, addr);
+				host_log("gx: compiled code: %s at %#lx turned around %u times in 0.1 s and refused again: "
+					 "esr %#x (class %#x, status %#x), page state %#x, the host's flags %#x, "
+					 "for the kernel type %#x permission %#x at %#lx+%#lx\n",
+					 names[access], (unsigned long)addr, loop_count, esr, esr >> 26,
+					 esr & 0x3f, gmem_page_state(addr), flags_at(page_of((void *)addr)), info.type,
+					 info.perm, (unsigned long)info.addr, (unsigned long)info.size);
+				sync_log();
+			}
+			fixed = 0;
+		}
+	}
+
 	/* The first ones, to tell in the log how far this got. */
 	if (fixed && said < 4 && __atomic_fetch_add(&said, 1, __ATOMIC_SEQ_CST) < 4) {
-		host_log("gx: compiled code: %s at %#lx\n", exec ? "a jump" : "a write",
+		host_log("gx: compiled code: %s at %#lx\n", names[access],
 			 (unsigned long)addr);
 		sync_log();
 	}
@@ -2217,12 +2783,13 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
 		}
 		{
 			/* What gmem_fault() said of it, if it was asked. */
-			int state = 0, exec = 0;
-			const char *why = gmem_fault_refused(ctx->far.x, &state, &exec);
+			int state = 0, access = 0;
+			const char *why = gmem_fault_refused(ctx->far.x, &state, &access);
 
 			if (why)
 				host_log("  the %s was not turned around: %s (page state %#x at the time)\n",
-					 exec ? "jump" : "access", why, state);
+					 access == GX_FAULT_EXEC ? "jump" : access == GX_FAULT_WRITE ? "write" : "read",
+					 why, state);
 			else
 				host_log("  gmem_fault() was not asked about this address\n");
 		}
@@ -2236,14 +2803,32 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
 			if (unit)
 				host_log("  pages of the unit at %#lx: %s\n", (unsigned long)unit, states);
 		}
+		gmem_report_code_given_up(ctx->far.x);
+		gmem_report_turns(ctx->far.x);
+		report_code_at(ctx->pc.x);
 		for (int i = 0; i < 29; i++)
 			host_log("  x%d  %#lx\n", i, (unsigned long)ctx->cpu_gprs[i].x);
 		host_log("  x29 %#lx\n", (unsigned long)ctx->fp.x);
 		/* Which thread, and who called whom up to here. */
 		for (int i = 0; i < GX_MAX_THREADS; i++)
 			if (gx_tp_tab[i].guest_tp != ~0UL && gx_tp_tab[i].thread &&
-			    gx_tp_tab[i].thread->host_id == threadGetCurHandle())
-				host_log("  thread %#x (%s)\n", threadGetCurHandle(), gx_tp_tab[i].thread->name);
+			    gx_tp_tab[i].thread->host_id == threadGetCurHandle()) {
+				const struct gx_thread *t = gx_tp_tab[i].thread;
+				unsigned n = t->failed_n < 4 ? t->failed_n : 4;
+
+				host_log("  thread %#x (%s)\n", threadGetCurHandle(), t->name);
+				/* Its last failed syscalls, the oldest first: a
+				 * program that ends itself for want of memory was
+				 * refused something just before. */
+				for (unsigned k = t->failed_n - n; k < t->failed_n; k++) {
+					const struct gx_failed *e = &t->failed[k % 4];
+
+					host_log("  failed syscall %ld(%#lx, %#lx) = %ld\n", e->nr,
+						 (unsigned long)e->a0, (unsigned long)e->a1, e->ret);
+				}
+			}
+		host_log("  guest pool: %lu MB free; the host's heap: %lu MB at its top (not malloc's count: it may be what broke)\n",
+			 (unsigned long)(pages_of_pool.free >> 8), (unsigned long)(heap_top_room() >> 20));
 		report_frames(ctx->fp.x);
 		host_log("Close it from the HOME menu.\n");
 		sync_log();
@@ -3459,7 +4044,7 @@ static int import_tree(const char *host, const char *guest)
 
 /* ---------- the menu and the run ---------- */
 
-#define MAX_COMMANDS 24
+#define MAX_COMMANDS 32
 #define MAX_ARGS 32
 
 static char commands[MAX_COMMANDS][1024];
@@ -3534,6 +4119,8 @@ static void read_commands(void)
 		line[strcspn(line, "\r\n")] = 0;
 		if (!strcmp(line, "#menu"))
 			always_menu = 1;
+		else if (!strcmp(line, "#diag"))
+			gx_diag = 1;
 		else if (line[0] == '#') {
 			for (size_t i = 0; i < CLOCK_COUNT; i++)
 				if (!strncmp(line + 1, clocks[i].name, 3) && line[4] == ' ')
@@ -3653,7 +4240,7 @@ static void kernel_print(const char *str, int len)
  * core. */
 static void free_cores(Handle thread)
 {
-	svcSetThreadCoreMask(thread, -3, 0x7);
+	svcSetThreadCoreMask(thread, -3, core_mask);
 }
 
 static lkl_thread_t (*kernel_thread_create)(void (*)(void *), void *);
@@ -3842,6 +4429,11 @@ static void count_kernel_use(struct kernel_use *u)
 			u->code++;
 			u->sizes[info.size <= 0x4000 ? 0 : info.size <= 0x40000 ? 1 : info.size <= 0x200000 ? 2 : 3]++;
 			u->perms[(info.perm & Perm_X) ? 3 : (info.perm & Perm_W) ? 2 : (info.perm & Perm_R) ? 1 : 0]++;
+			if (info.size <= 0x4000) {
+				int st = gmem_page_state(info.addr);
+
+				u->small[st < 0 || (st & 0x38) ? 4 : (st & 7) == 7 ? 0 : (st & 4) ? 1 : (st & 7) ? 2 : 3]++;
+			}
 		} else if (info.type == MemType_SharedMem)
 			u->shared++;
 		else if (info.type == MemType_Heap)
@@ -3861,9 +4453,12 @@ static void report_kernel_use(void)
 	host_log("gx: kernel memory blocks: %lu (%lu guest, %lu shared, %lu heap); "
 		 "%d shared objects; %lu MB of the pool free\n",
 		 u.blocks, u.code, u.shared, u.heap, handles, (unsigned long)(pages_of_pool.free >> 8));
-	host_log("gx: guest blocks by size: %lu up to 16 KB, %lu to 256 KB, %lu to 2 MB, %lu larger; "
-		 "by use: %lu nothing, %lu read, %lu write, %lu run\n",
-		 u.sizes[0], u.sizes[1], u.sizes[2], u.sizes[3], u.perms[0], u.perms[1], u.perms[2], u.perms[3]);
+	if (gx_diag)
+		host_log("gx: guest blocks by size: %lu up to 16 KB, %lu to 256 KB, %lu to 2 MB, %lu larger; "
+		 "by use: %lu nothing, %lu read, %lu write, %lu run; the small ones: %lu compiled code, %lu other "
+		 "code, %lu data, %lu data without access, %lu other\n",
+		 u.sizes[0], u.sizes[1], u.sizes[2], u.sizes[3], u.perms[0], u.perms[1], u.perms[2], u.perms[3],
+		 u.small[0], u.small[1], u.small[2], u.small[3], u.small[4]);
 }
 
 /* Who called whom, as far as the frames of the stack tell from fp. */
@@ -3986,19 +4581,61 @@ static void watchdog(void *arg)
 		}
 		u64 report_started = armGetSystemTick();
 
-		host_log("gx: after %d s\n", seconds);
 		bury_threads();
-		video_report();
-		audio_report();
-		latency_report();
-		hitch_report();
-		gx_report_calls();
-		nx_report_holds();
-		disk_report();
-		nat_report();
-		wl_report();
+		/* Without gx_diag, the state of things every 30 s only: what a
+		 * hang or a crash later needs to be read against. */
+		if (!gx_diag && seconds % 30) {
+			/* The kernel is still asked every 10 s (see below). */
+			if (kernel_up && kernel_asked) {
+				host_log("gx: the kernel has not answered for 10 s\n");
+				if (!told++)
+					report_stuck();
+			} else {
+				kernel_asked = kernel_up;
+			}
+			continue;
+		}
+		host_log("gx: after %d s\n", seconds);
+		if (gx_diag) {
+			video_report();
+			audio_report();
+			latency_report();
+			hitch_report();
+			gx_report_calls();
+			nx_report_holds();
+			disk_report();
+			nat_report();
+			wl_report();
+		}
+		{
+			/* The process's memory as the kernel counts it, and the heap
+			 * that is left to the host itself (Mesa's textures and the
+			 * video's pictures come out of it): run 81 ended in Skia's
+			 * out-of-memory when the video started. */
+			u64 total = 0, used = 0;
+			struct mallinfo mi = mallinfo();
+			unsigned long big_now, big_peak, big_size, big_count, big_fell;
+
+			bigheap_check();
+			bigheap_usage(&big_now, &big_peak, &big_size, &big_count, &big_fell);
+
+			svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+			svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+			host_log("gx: memory: %lu MB used of %lu MB; the host's heap: %lu MB free (%lu MB of it held by "
+				 "malloc in %lu pieces, of %lu MB taken); the guest's pool: %lu MB, %lu MB free, "
+				 "%lu pieces lent by the heap and %lu given back so far; %lu MB of the heap given to "
+				 "shared memory; %lu MB at the heap's top; large allocations %lu MB (%lu at most) of %lu, "
+				 "%lu so far, %lu went to the heap\n",
+				 (unsigned long)(used >> 20), (unsigned long)(total >> 20),
+				 (unsigned long)(heap_room() >> 20), (unsigned long)((size_t)mi.fordblks >> 20),
+				 (unsigned long)mi.ordblks, (unsigned long)((size_t)mi.arena >> 20),
+				 (unsigned long)(pool_chunks_now * POOL_CHUNK >> 20),
+				 (unsigned long)(pages_of_pool.free >> 8), (unsigned long)pool_lent,
+				 (unsigned long)pool_recalled, (unsigned long)(heap_given_to_shared >> 20),
+				 (unsigned long)(heap_top_room() >> 20), big_now, big_peak, big_size, big_count, big_fell);
+		}
 		gmem_report();
-		if (gl_swaps != swaps) {
+		if (gx_diag && gl_swaps != swaps) {
 			host_log("gx: gl: %u pictures in 10 s, the longest wait between two %lu ms, ending at %lu.%lu s\n",
 				 gl_swaps - swaps, (unsigned long)(gl_longest_gap_ns / 1000000),
 				 (unsigned long)(armTicksToNs(gl_longest_gap_at - run_started) / 1000000000),
@@ -4013,9 +4650,13 @@ static void watchdog(void *arg)
 		 * lock in hand. */
 		if (seconds % 30 == 0) {
 			report_kernel_use();
-			host_log("gx: host threads: %d\n", count_threads() + 1);   /* and this one */
-			report_clocks();
-			gx_report_threads();
+			if (gx_diag) {
+				report_pool_pieces();
+				gmem_report_shared();
+				host_log("gx: host threads: %d\n", count_threads() + 1);   /* and this one */
+				report_clocks();
+				gx_report_threads();
+			}
 		}
 		if (!kernel_up) {
 			host_log("gx: the kernel has not started yet\n");
@@ -4026,9 +4667,18 @@ static void watchdog(void *arg)
 		} else {
 			kernel_asked = 1;
 		}
-		sync_log();
-		host_log("gx: this report took %lu ms\n",
-			 (unsigned long)(armTicksToNs(armGetSystemTick() - report_started) / 1000000));
+		{
+			/* The sync of the log is the card's time, not this report's
+			 * (run 79: 15-720 ms, unrelated to the lines written). */
+			u64 reported = armGetSystemTick(), synced;
+
+			sync_log();
+			synced = armGetSystemTick();
+			if (gx_diag)
+				host_log("gx: this report took %lu ms, and %lu ms more to sync the log on the card\n",
+					 (unsigned long)(armTicksToNs(reported - report_started) / 1000000),
+					 (unsigned long)(armTicksToNs(synced - reported) / 1000000));
+		}
 	}
 }
 
@@ -4107,8 +4757,21 @@ int main(int argc, char **argv)
 		svcExitProcess();   /* see __libnx_initheap() */
 	}
 	consoleClear();
+	/* The last run's log stays, as chromium-nx-prev.log: run 97 started the
+	 * browser after a test, and the test's log was gone. */
+	remove(GX_DIR "/chromium-nx-prev.log");
+	rename(GX_DIR "/chromium-nx.log", GX_DIR "/chromium-nx-prev.log");
 	log_file = fopen(GX_DIR "/chromium-nx.log", "w");
 	set_clocks();
+	{
+		u64 mask = 0;
+
+		if (R_SUCCEEDED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) && (mask & 0xf)) {
+			core_mask = (u32)(mask & 0xf);
+			core_count = __builtin_popcount(core_mask);
+		}
+		host_log("gx: cores: %d (mask %#x)\n", core_count, core_mask);
+	}
 
 	if (commands[choice][0] == '[' && strchr(commands[choice], ']'))
 		memmove(commands[choice], strchr(commands[choice], ']') + 1,

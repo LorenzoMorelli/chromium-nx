@@ -26,6 +26,8 @@
 
 static int next_id = 1;
 static int window;          /* Chromium shows itself: see cdp_start() */
+static unsigned pressure_sent;   /* see check_memory() */
+static int pressure_id;          /* the id of the last one, for its answer */
 static int ask, wanted, page_action;   /* between wl.c's thread and ours */
 /* With a window there may be several pages, one per tab, each with a session
  * of its own; they come and go as tabs do. */
@@ -310,6 +312,8 @@ static void handle_window_message(const char *message)
 		strcpy(pages[slot], id);
 		json_escape(script, sizeof(script), page_script);
 		send_command(id, "Page.enable", "{}");
+		if (gx_diag)
+			send_command(id, "Performance.enable", "{}");
 		snprintf(params, sizeof(params), "{\"source\":\"%s\"}", script);
 		send_command(id, "Page.addScriptToEvaluateOnNewDocument", params);
 		snprintf(params, sizeof(params), "{\"expression\":\"%s\"}", script);
@@ -337,12 +341,31 @@ static void handle_window_message(const char *message)
 	}
 }
 
+static void handle_metrics(const char *message);   /* below, with ask_metrics() */
+
 static void handle_message(char *message, size_t len)
 {
 	static char frame_session[32];
 	char *data;
 
+	{
+		static int errors;
+
+		if (strstr(message, "\"error\":{") && errors++ < 4)
+			host_log("gx: cdp: %.*s\n", len < 300 ? (int)len : 300, message);
+		if (pressure_id && pressure_sent <= 2) {
+			/* The first answers to the pressure notification: that
+			 * the browser takes it (the method is of its own session). */
+			char id[24];
+
+			snprintf(id, sizeof(id), "{\"id\":%d,", pressure_id);
+			if (!strncmp(message, id, strlen(id)))
+				host_log("gx: cdp: the pressure notification was answered: %.*s\n",
+					 len < 120 ? (int)len : 120, message);
+		}
+	}
 	if (window) {
+		handle_metrics(message);
 		handle_window_message(message);
 		return;
 	}
@@ -451,6 +474,101 @@ static void handle_input(const struct cdp_input *in)
 	}
 }
 
+/* Once a second: if the host is short of memory, Chromium is told so
+ * (Memory.simulatePressureNotification, to the browser: every process of it,
+ * which here is the one), and not again for 15 s, the time to see the memory
+ * come back through madvise() and munmap(). Said in the log each time. */
+/*
+ * Every 30 s, what each page holds by Chromium's own count: its JavaScript
+ * heap, its DOM, and how much video its media elements keep ahead (MSE
+ * buffers bytes in proportion), to know where the guest's memory goes.
+ */
+#define METRICS_EVERY 30000000000ULL
+static int metrics_first_id, metrics_last_id;
+static const char buffered_script[] =
+	"(()=>{let s=0,n=0;for(const v of document.querySelectorAll('video')){n++;"
+	"for(let i=0;i<v.buffered.length;i++)s+=v.buffered.end(i)-v.buffered.start(i)}"
+	"return 'gx-buf:'+n+':'+s.toFixed(0)})()";
+
+static void ask_metrics(void)
+{
+	static uint64_t asked;
+	uint64_t now = host_now_ns();
+	char params[512], script[400];
+
+	if (!gx_diag || !window || !page_count || now - asked < METRICS_EVERY)
+		return;   /* DevTools asks take the page's thread too: diagnostics only */
+	asked = now;
+	json_escape(script, sizeof(script), buffered_script);
+	snprintf(params, sizeof(params), "{\"expression\":\"%s\"}", script);
+	metrics_first_id = next_id;
+	page_command("Performance.getMetrics", "{}");
+	page_command("Runtime.evaluate", params);
+	metrics_last_id = next_id - 1;
+}
+
+/* The number after "name":"<name>","value": in a Performance.getMetrics answer. */
+static double metric(const char *message, const char *name)
+{
+	char pattern[64];
+	const char *at;
+
+	snprintf(pattern, sizeof(pattern), "\"name\":\"%s\",\"value\":", name);
+	at = strstr(message, pattern);
+	return at ? strtod(at + strlen(pattern), NULL) : -1;
+}
+
+static void handle_metrics(const char *message)
+{
+	int id;
+	const char *at;
+
+	if (!metrics_first_id || sscanf(message, "{\"id\":%d,", &id) != 1 ||
+	    id < metrics_first_id || id > metrics_last_id)
+		return;
+	if (strstr(message, "\"metrics\":[")) {
+		host_log("gx: page: JS heap %.0f MB used of %.0f, %.0f nodes, %.0f documents, %.0f frames, "
+			 "%.0f layout objects, %.0f listeners\n",
+			 metric(message, "JSHeapUsedSize") / 1048576, metric(message, "JSHeapTotalSize") / 1048576,
+			 metric(message, "Nodes"), metric(message, "Documents"), metric(message, "Frames"),
+			 metric(message, "LayoutObjects"), metric(message, "JSEventListeners"));
+	} else if ((at = strstr(message, "gx-buf:"))) {
+		int videos = 0, seconds = 0;
+
+		if (sscanf(at, "gx-buf:%d:%d", &videos, &seconds) == 2 && videos)
+			host_log("gx: page: %d video elements, %d s of media buffered\n", videos, seconds);
+	}
+}
+
+static void check_memory(void)
+{
+	static uint64_t checked, told;
+	uint64_t now = host_now_ns();
+	unsigned pool_mb = 0, heap_mb = 0;
+
+	if (now - checked < 1000000000ULL)
+		return;
+	checked = now;
+	if (!host_memory_low(&pool_mb, &heap_mb) || now - told < 15000000000ULL)
+		return;
+	told = now;
+	pressure_sent++;
+	pressure_id = next_id;
+	/* Moderate first, critical only when nearly out: runs 87 and 88 ran
+	 * out of shared memory within seconds of a critical one (16 pieces of
+	 * 16 MB to 31 while Netflix played, the kernel's files 448 MB), as if
+	 * what was shed were made again at once. */
+	{
+		int critical = pool_mb < 64 || heap_mb < 32;
+
+		send_command("", "Memory.simulatePressureNotification",
+			     critical ? "{\"level\":\"critical\"}" : "{\"level\":\"moderate\"}");
+		host_log("gx: memory low (%u MB of the pool, %u MB of the heap in one piece): Chromium is told to shed "
+			 "what it can, %s (%u times so far)\n", pool_mb, heap_mb, critical ? "critical" : "moderate",
+			 pressure_sent);
+	}
+}
+
 static void cdp_thread(void *arg)
 {
 	host_thread_call_me("cdp");
@@ -489,6 +607,8 @@ static void cdp_thread(void *arg)
 			if (len == MESSAGE_MAX - 1)
 				len = 0;   /* not a message we can do anything with */
 		}
+		check_memory();
+		ask_metrics();
 		if (window) {
 			/* The page that is on the screen is the one that acts:
 			 * the others are told the same and know they are not it. */

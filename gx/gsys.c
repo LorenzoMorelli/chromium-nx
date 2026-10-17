@@ -32,6 +32,7 @@ struct gx_tp_slot gx_tp_tab[GX_MAX_THREADS] = {
 };
 struct gx_thread *gx_main_thread;
 int gx_trace;
+int gx_diag;
 
 static int cpus = 1;
 
@@ -335,6 +336,8 @@ static long do_clone(struct gx_frame *f)
 		return -GX_EAGAIN;
 	}
 	t->clear_tid = NULL;
+	t->stack_lo = t->stack_top = t->stack_ready = 0;   /* a slot of a thread that went */
+	t->fault_retried = 0;
 	t->nr = -1;
 	t->host_id = 0;
 	t->name[0] = 0;
@@ -479,6 +482,30 @@ static long open_maps(void)
 	return fd;
 }
 
+/* A line of the guest's that says nothing new, every few seconds: Chromium's
+ * complaints that there is no D-Bus, and that its memory dumps cannot count
+ * resident pages (some 450 of the 470 lines it wrote in run 108). Kept with
+ * gx_diag. The rest of what it writes goes to the log as it is. */
+static int guest_noise(const char *buf, size_t len)
+{
+	static const char *const noise[] = {
+		"dbus/bus.cc", "dbus/object_proxy.cc", "process_memory_dump.cc", "font_unique_name_lookup",
+	};
+	size_t n = len < 160 ? len : 160;
+
+	if (gx_diag)
+		return 0;
+	for (size_t i = 0; i < sizeof(noise) / sizeof(noise[0]); i++) {
+		size_t k = strlen(noise[i]);
+
+		for (size_t at = 0; at + k <= n; at++)
+			if (buf[at] == noise[i][0] && !memcmp(buf + at, noise[i], k))
+				return 1;
+	}
+	return 0;
+}
+
+
 static long dispatch(struct gx_frame *f, struct gx_thread *self)
 {
 	long nr = f->x[8];
@@ -511,6 +538,27 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 			return ret;
 		break;
 	}
+	case 169: {                        /* gettimeofday: the same clock, in microseconds */
+		struct lkl_timespec now;
+		int64_t *tv = (int64_t *)f->x[0];
+
+		/* Run 76: 10,000-26,000 a 10 s, 150-570 ms of the kernel's one
+		 * processor at 1 GHz. The browser asks for the time zone too
+		 * (run 77, which still went to the kernel): the kernel's is
+		 * UTC, minutes west 0 and no daylight saving, never set here. */
+		int32_t *tz = (int32_t *)f->x[1];
+
+		if ((tv && !gmem_accessible(f->x[0], 16, 1)) || (tz && !gmem_accessible(f->x[1], 8, 1)) ||
+		    fast_clock_gettime(0, &now))
+			break;
+		if (tv) {
+			tv[0] = now.tv_sec;
+			tv[1] = now.tv_nsec / 1000;
+		}
+		if (tz)
+			tz[0] = tz[1] = 0;
+		return 0;
+	}
 	case 114:                          /* clock_settime: the constants are no more */
 		memset(clock_known, 0, sizeof(clock_known));
 		break;
@@ -518,7 +566,7 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 
 	switch (nr) {
 	case 222: {
-		long ret = gmem_mmap(f->x[0], f->x[1], (int)f->x[2], (int)f->x[3], (int)f->x[4], f->x[5]);
+		long ret = gmem_mmap(f->x[0], f->x[1], (int)f->x[2], (int)f->x[3], (int)f->x[4], f->x[5], f);
 		static int said;
 
 		/* A program that is refused memory seldom says so before it
@@ -529,11 +577,11 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 				 (unsigned long)(f->x[1] >> 10), (int)f->x[2], (int)f->x[3], (int)f->x[4], ret);
 		return ret;
 	}
-	case 215: return gmem_munmap(f->x[0], f->x[1]);
+	case 215: return gmem_munmap(f->x[0], f->x[1], f);
 	case 226: return gmem_mprotect(f->x[0], f->x[1], (int)f->x[2]);
 	case 214: return gmem_brk(f->x[0]);
 	case 216: return -GX_ENOMEM;       /* mremap: glibc falls back to malloc+copy */
-	case 233: return gmem_madvise(f->x[0], f->x[1], (int)f->x[2]);
+	case 233: return gmem_madvise(f->x[0], f->x[1], (int)f->x[2], f);
 
 	case GX_SYS_HOST_SYMBOL: {
 		void *fn = host_symbol((const char *)f->x[0]);
@@ -668,7 +716,8 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 
 	case 64:                           /* write */
 		if (fd == 1 || fd == 2) {
-			host_console_write(fd, (void *)f->x[1], f->x[2]);
+			if (!guest_noise((const char *)f->x[1], f->x[2]))
+				host_console_write(fd, (void *)f->x[1], f->x[2]);
 			return f->x[2];
 		}
 		break;
@@ -678,7 +727,8 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 			long total = 0;
 
 			for (int i = 0; i < (int)f->x[2]; i++) {
-				host_console_write(fd, iov[i].base, iov[i].len);
+				if (!guest_noise(iov[i].base, iov[i].len))
+					host_console_write(fd, iov[i].base, iov[i].len);
 				total += iov[i].len;
 			}
 			return total;
@@ -774,7 +824,7 @@ static void report_thread(struct gx_thread *t, uint64_t elapsed)
 
 void gx_report_kernel_memory(void)
 {
-	static const char *const wanted[] = { "MemTotal", "MemFree", "Cached", "Unevictable", "Slab" };
+	static const char *const wanted[] = { "MemTotal", "MemFree", "Cached", "Unevictable", "Slab", "Shmem" };
 	char text[2048], line[160] = "gx: kernel memory:";
 	long free_kb = 0, cached_kb = 0;
 	int fd = lkl_sys_open("/proc/meminfo", LKL_O_RDONLY, 0);
@@ -826,7 +876,8 @@ void gx_report_kernel_memory(void)
 		}
 	}
 	line[strlen(line) - 1] = '\n';
-	host_log("%s", line);
+	if (gx_diag)
+		host_log("%s", line);
 	/* The kernel keeps what it read of files in its memory, all of it it
 	 * can. It was told to let go whenever less than 160 MB was free, so
 	 * that what needs a piece of some size (shared memory, a socket's
@@ -860,7 +911,8 @@ void gx_report_kernel_memory(void)
 		text[n] = 0;
 		slash = strchr(text, '/');
 		if (slash)
-			host_log("gx: kernel tasks: %ld\n", strtol(slash + 1, NULL, 10));
+			if (gx_diag)
+				host_log("gx: kernel tasks: %ld\n", strtol(slash + 1, NULL, 10));
 	}
 	/* GX_KERNEL_THREADS: which of them are its own (no command line). */
 	if (getenv("GX_KERNEL_THREADS")) {
@@ -1046,6 +1098,8 @@ long gx_do_syscall(struct gx_frame *f)
 	struct gx_thread *self = (struct gx_thread *)f->ctx;
 	long ret;
 
+	/* The frame is on the guest's stack: its address is the thread's sp. */
+	gmem_stack_syscall((uint64_t)f, self);
 	for (int i = 0; i < 4; i++)
 		self->args[i] = f->x[i];
 	self->nr = f->x[8];
@@ -1057,7 +1111,7 @@ long gx_do_syscall(struct gx_frame *f)
 		self->name[sizeof(self->name) - 1] = 0;
 		host_thread_named(self->host_id, self->name);
 	}
-	if (f->x[8] == 119 && (f->x[0] == 0 || f->x[0] == self->tid))   /* sched_setscheduler, itself */
+	if (f->x[8] == 119 && (f->x[0] == 0 || (int)f->x[0] == self->tid))   /* sched_setscheduler, itself */
 		host_thread_scheduling(self->host_id, (int)f->x[1]);
 	if (f->x[8] == 140 && f->x[0] == 0) {   /* setpriority(PRIO_PROCESS, a thread or 0, nice) */
 		struct gx_thread *t = f->x[1] == 0 || (int)f->x[1] == self->tid ? self : NULL;
@@ -1081,6 +1135,15 @@ long gx_do_syscall(struct gx_frame *f)
 
 		ret = dispatch(f, self);
 		took = host_now_ns() - started;
+		if (ret < 0 && ret > -4096 && ret != -2 && ret != -4 && ret != -11 && ret != -17 && ret != -32 &&
+		    ret != -38 && ret != -110 && ret != -115) {
+			struct gx_failed *e = &self->failed[self->failed_n++ % 4];
+
+			e->nr = nr;
+			e->ret = ret;
+			e->a0 = f->x[0];
+			e->a1 = f->x[1];
+		}
 		if (nr >= 0 && nr < LONGEST_CALLS && nr != 22 && nr != 73 && nr != 98 && nr != 101 &&
 		    nr != 115 && nr != 63 && nr != 207 && nr != 212 && nr != 260 && nr != 203 &&
 		    took > longest_call_ns[nr])

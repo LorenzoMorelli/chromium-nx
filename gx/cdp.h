@@ -66,5 +66,10 @@ extern int cdp_frames_per_second;
 void host_frame(const uint8_t *jpeg, size_t len);
 /* The next thing the user did, if any: returns 0 when there is nothing. */
 int host_input(struct cdp_input *in);
+/* Whether the host is short of memory for the guest or for itself, and how
+ * much each has left: asked once a second. Chromium is then told to shed
+ * what it can (caches, tiles, garbage), the way an operating system would
+ * tell it: run 81-83 died of memory nobody had asked it to let go of. */
+int host_memory_low(unsigned *pool_mb, unsigned *heap_mb);
 
 #endif

@@ -41,7 +41,32 @@ struct decoder {
 };
 
 static struct decoder decoders[MAX_DECODERS];
+/* Every call into the host's decoders holds it, from open to close: two
+ * decoders of the Switch's hardware (nvtegra) used at once by two threads
+ * broke inside FFmpeg (tests/videostress.c on the console: av_buffer_ref of a
+ * buffer already gone within seconds; runs 94 and 103 died of it as a page's
+ * previews opened decoders one after the other). With the software decoder
+ * they do not. There is one decoder in the hardware anyway. */
 static struct host_lock *lock;
+static int said_open;   /* the first decoder said, see gx_video_open() */
+
+static void video_lock(void)
+{
+	if (!__atomic_load_n(&lock, __ATOMIC_ACQUIRE)) {
+		struct host_lock *made = host_lock_new(), *none = NULL;
+
+		if (!__atomic_compare_exchange_n(&lock, &none, made, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			(void)made;   /* another thread's won; this one is not used */
+	}
+	host_lock_acquire(lock);
+}
+
+static void video_unlock(void)
+{
+	host_lock_release(lock);
+}
+
+static void close_decoder(struct decoder *d);
 /* Where the time goes, for video_report(): pictures handed to the guest, and
  * the time spent decoding them (waiting for the hardware included) and
  * copying them out. */
@@ -124,9 +149,7 @@ long gx_video_open(const uint8_t *extradata, long size)
 	struct decoder *d = NULL;
 	long handle = -1;
 
-	if (!lock)
-		lock = host_lock_new();
-	host_lock_acquire(lock);
+	video_lock();
 	for (int i = 0; i < MAX_DECODERS && !d; i++)
 		if (!decoders[i].ctx) {
 			d = &decoders[i];
@@ -137,9 +160,10 @@ long gx_video_open(const uint8_t *extradata, long size)
 		d->last_pts = AV_NOPTS_VALUE;
 		d->ctx = avcodec_alloc_context3(codec);
 	}
-	host_lock_release(lock);
-	if (!d || !d->ctx)
+	if (!d || !d->ctx) {
+		video_unlock();
 		return -1;
+	}
 	if (size > 0) {
 		d->ctx->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
 		if (d->ctx->extradata) {
@@ -150,10 +174,15 @@ long gx_video_open(const uint8_t *extradata, long size)
 	d->ctx->pkt_timebase = (AVRational){ 1, 1000000 };
 #ifdef __SWITCH__
 	{
-		AVBufferRef *device = NULL;
+		/* One device for all the decoders, made once and kept: a device
+		 * each, two decoders open at once (a page's previews) wrote over
+		 * the host's heap even taking turns (tests/videostress.c on the
+		 * console, run 105). FFmpeg's way is decoders sharing one. */
+		static AVBufferRef *device;
 
-		if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_NVTEGRA, NULL, NULL, 0) >= 0) {
-			d->ctx->hw_device_ctx = device;
+		if (!device && av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_NVTEGRA, NULL, NULL, 0) < 0)
+			device = NULL;
+		if (device && (d->ctx->hw_device_ctx = av_buffer_ref(device))) {
 			d->ctx->get_format = pick_format;
 			d->hardware = 1;
 		} else {
@@ -165,11 +194,16 @@ long gx_video_open(const uint8_t *extradata, long size)
 	d->plain = av_frame_alloc();
 	if (!d->packet || !d->plain || avcodec_open2(d->ctx, codec, NULL) < 0) {
 		host_log("gx: video: the host's H.264 decoder does not open\n");
-		gx_video_close(handle);
+		close_decoder(d);
+		video_unlock();
 		return -1;
 	}
-	host_log("gx: video: H.264 is decoded by the host%s (%ld bytes of extradata)\n",
-		 d->hardware ? ", in hardware" : "", size);
+	video_unlock();
+	/* Once, and for every decoder only with the diagnostics on: the
+	 * previews of a page open one after the other. */
+	if (gx_diag || !__atomic_exchange_n(&said_open, 1, __ATOMIC_RELAXED))
+		host_log("gx: video: H.264 is decoded by the host%s (%ld bytes of extradata)\n",
+			 d->hardware ? ", in hardware" : "", size);
 	return handle;
 }
 
@@ -238,7 +272,7 @@ static long send_packet(long handle, const uint8_t *data, long size, int64_t pts
 	return ret < 0 && ret != AVERROR(EAGAIN) ? -1 : 0;
 }
 
-long gx_video_receive(long handle, struct gx_video_frame *out)
+static long receive_picture(long handle, struct gx_video_frame *out)
 {
 	struct decoder *d = decoder_of(handle);
 	AVFrame *frame;
@@ -263,7 +297,7 @@ long gx_video_receive(long handle, struct gx_video_frame *out)
 	out->primaries = frame->color_primaries;
 	out->transfer = frame->color_trc;
 	out->space = frame->colorspace;
-	if (!d->pictures++)
+	if (!d->pictures++ && gx_diag)
 		host_log("gx: video: first picture, %dx%d (%s)\n", frame->width, frame->height,
 			 av_get_pix_fmt_name(frame->format));
 	/* Its distance to the one before, in the stream (in microseconds:
@@ -274,6 +308,16 @@ long gx_video_receive(long handle, struct gx_video_frame *out)
 	d->last_pts = out->pts;
 	last_picture_ns = host_now_ns();
 	return 1;
+}
+
+long gx_video_receive(long handle, struct gx_video_frame *out)
+{
+	long ret;
+
+	video_lock();
+	ret = receive_picture(handle, out);
+	video_unlock();
+	return ret;
 }
 
 uint64_t video_frame_interval(uint64_t now)
@@ -342,8 +386,9 @@ static int prepare_plain(struct decoder *d, const AVFrame *frame)
 	d->plain_memory = memory;
 	d->plain_width = frame->width;
 	d->plain_height = frame->height;
-	host_log("gx: video: pictures of %dx%d taken out to rows of %d bytes\n", frame->width,
-		 frame->height, pitch);
+	if (gx_diag)
+		host_log("gx: video: pictures of %dx%d taken out to rows of %d bytes\n", frame->width,
+			 frame->height, pitch);
 	return 0;
 }
 
@@ -415,7 +460,9 @@ long gx_video_send(long handle, const uint8_t *data, long size, int64_t pts)
 	long ret;
 
 	host_work_begin();
+	video_lock();
 	ret = send_packet(handle, data, size, pts);
+	video_unlock();
 	host_work_end();
 	return ret;
 }
@@ -426,7 +473,9 @@ long gx_video_copy(long handle, uint8_t *y, long y_stride, uint8_t *u, long u_st
 	long ret;
 
 	host_work_begin();
+	video_lock();
 	ret = copy_picture(handle, y, y_stride, u, u_stride, v, v_stride);
+	video_unlock();
 	host_work_end();
 	return ret;
 }
@@ -456,26 +505,35 @@ static void forget_pictures(struct decoder *d)
 
 void gx_video_flush(long handle)
 {
-	struct decoder *d = decoder_of(handle);
+	struct decoder *d;
 
-	if (!d)
-		return;
-	avcodec_flush_buffers(d->ctx);
-	forget_pictures(d);
-	d->drained = 0;
-	d->last_pts = AV_NOPTS_VALUE;
+	video_lock();
+	d = decoder_of(handle);
+	if (d) {
+		avcodec_flush_buffers(d->ctx);
+		forget_pictures(d);
+		d->drained = 0;
+		d->last_pts = AV_NOPTS_VALUE;
+	}
+	video_unlock();
 }
 
-void gx_video_close(long handle)
+/* The lock in hand. */
+static void close_decoder(struct decoder *d)
 {
-	struct decoder *d = handle >= 0 && handle < MAX_DECODERS ? &decoders[handle] : NULL;
-
 	if (!d || !d->ctx)
 		return;
 	forget_pictures(d);
 	av_frame_free(&d->plain);
 	av_packet_free(&d->packet);
 	avcodec_free_context(&d->ctx);
+}
+
+void gx_video_close(long handle)
+{
+	video_lock();
+	close_decoder(handle >= 0 && handle < MAX_DECODERS ? &decoders[handle] : NULL);
+	video_unlock();
 }
 
 void *video_symbol(const char *name)

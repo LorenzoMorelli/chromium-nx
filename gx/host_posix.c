@@ -180,6 +180,16 @@ static int records_commit(void *addr, size_t len, int prot)
 
 		records_calls++;
 		for (size_t i = 0; i < run; i++) {
+			/* What the console's kernel refuses or the pool gets
+			 * wrong (run 71: a page of the pool zeroed while it was
+			 * still mapped): said, a few times. */
+			static int said;
+
+			if ((records_src[first + done + i] || records_pool_piece[src + i]) && said++ < 8)
+				host_log("gx: records: %s at arena page %#lx (pool page %#lx)\n",
+					 records_src[first + done + i] ? "commit over a mapped page"
+								       : "a pool page taken while mapped",
+					 (unsigned long)(first + done + i), (unsigned long)(src + i));
 			records_src[first + done + i] = src + i + 1;
 			records_prot[first + done + i] = prot;
 			records_piece[first + done + i] = records_calls;
@@ -289,11 +299,24 @@ struct start {
 	void *arg;
 };
 
+/* The fault handler runs on a stack of its own: a guest's thread may fault
+ * because its stack grows into pages gmem commits when first touched, and
+ * the handler on that same stack would fault again. */
+static void own_signal_stack(void)
+{
+	stack_t ss = { .ss_size = 64 << 10 };
+
+	ss.ss_sp = malloc(ss.ss_size);
+	if (ss.ss_sp)
+		sigaltstack(&ss, NULL);
+}
+
 static void *thread_start(void *p)
 {
 	struct start s = *(struct start *)p;
 
 	free(p);
+	own_signal_stack();
 	s.fn(s.arg);
 	return NULL;
 }
@@ -326,6 +349,40 @@ void host_thread_scheduling(uint64_t thread, int policy) {}
 void host_thread_nice(uint64_t thread, const char *name, int nice) {}
 void host_work_begin(void) {}
 void host_work_end(void) {}
+void host_hold_begin(int turn) { (void)turn; }
+/* The pool is the Switch's measure of memory (below); the PC's own heap is
+ * never short. GX_PRESSURE_TEST=1 says the memory is low at every check, to
+ * see what Chromium does when told. */
+int host_memory_low(unsigned *pool_mb, unsigned *heap_mb)
+{
+	uint64_t host_free_pages(void);
+	uint64_t pages = host_free_pages();
+
+	int unlimited = pages >= (1UL << 40);   /* no pool: see host_free_pages() */
+
+	*pool_mb = unlimited ? 0 : (unsigned)(pages >> 8);
+	*heap_mb = 0;
+	return getenv("GX_PRESSURE_TEST") != NULL || (!unlimited && *pool_mb < 160);
+}
+
+/* No pool here but GX_RECORDS's; GX_POOL_MB makes one up otherwise, to try
+ * what a Switch runs into. */
+uint64_t host_free_pages(void)
+{
+	static uint64_t limit = 1;
+
+	if (records_src)
+		return records_pool.free;   /* the console's pool, counted (GX_RECORDS) */
+	if (limit == 1) {
+		const char *mb = getenv("GX_POOL_MB");
+
+		limit = mb ? (uint64_t)atol(mb) << 8 : 0;
+	}
+	if (!limit)
+		return ~0UL >> 1;
+	return gmem_committed_pages() < limit ? limit - gmem_committed_pages() : 0;
+}
+void host_hold_end(void) {}
 void host_thread_call_me(const char *what) {}
 void host_thread_drawing(void) {}
 
@@ -1068,7 +1125,57 @@ static void put_hex(const char *label, uint64_t v)
 	write(2, buf, n);
 }
 
+/* A read or a write, by the syndrome register the kernel leaves with the
+ * context (an ESR_MAGIC record among the reserved words); a write when it is
+ * not there (qemu-user may not give it). Counted for the report. */
+static unsigned faults_with_esr, faults_without_esr;
+
+static int fault_access(const ucontext_t *uc)
+{
+	const uint8_t *p = (const uint8_t *)uc->uc_mcontext.__reserved;
+	const uint8_t *end = p + sizeof(uc->uc_mcontext.__reserved);
+
+	while (p + 16 <= end) {
+		uint32_t magic, size;
+		uint64_t esr;
+
+		memcpy(&magic, p, 4);
+		memcpy(&size, p + 4, 4);
+		if (!magic || size < 8)
+			break;
+		if (magic == 0x45535201) {   /* ESR_MAGIC */
+			memcpy(&esr, p + 8, 8);
+			faults_with_esr++;
+			return (esr >> 26) == 0x24 && !(esr & 0x40) ? GX_FAULT_READ : GX_FAULT_WRITE;
+		}
+		p += size;
+	}
+	faults_without_esr++;
+	return GX_FAULT_WRITE;
+}
+
+/* The PC's report of them: a line when the counts changed. */
+static void faults_report(void)
+{
+	static unsigned said_with, said_without;
+
+	if (faults_with_esr != said_with || faults_without_esr != said_without)
+		host_log("gx: faults: %u with the syndrome register, %u without (taken as writes)\n",
+			 faults_with_esr, faults_without_esr);
+	said_with = faults_with_esr;
+	said_without = faults_without_esr;
+}
+
 /* Runs on a guest thread pointer: nothing here may touch host TLS. */
+static uint64_t host_main_tp;   /* the host's thread pointer of the first thread */
+static pid_t host_main_tid;
+
+/* Without the thread pointer (it may be the guest's): by the kernel's id. */
+static int pthread_self_is_main(void)
+{
+	return (pid_t)syscall(SYS_gettid) == host_main_tid;
+}
+
 static void on_fault(int sig, siginfo_t *info, void *uctx)
 {
 	ucontext_t *uc = uctx;
@@ -1080,19 +1187,43 @@ static void on_fault(int sig, siginfo_t *info, void *uctx)
 		 * the host's thread pointer to find out: this may be the guest
 		 * running. */
 		uint64_t tp, addr = (uint64_t)info->si_addr;
-		int fixed;
+		int fixed, access = addr == pc ? GX_FAULT_EXEC : fault_access(uc);
+
+		int known = 0;
 
 		__asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
 		for (int i = 0; i < GX_MAX_THREADS; i++)
-			if (gx_tp_tab[i].guest_tp == tp)
+			if (gx_tp_tab[i].guest_tp == tp) {
 				__asm__ volatile("msr tpidr_el0, %0" : : "r"(gx_tp_tab[i].thread->host_tp));
-		fixed = gmem_fault(addr, addr == pc);
+				known = 1;
+			}
+		/* The guest's first thread before it has said its thread pointer
+		 * (ld.so sets it after its first instructions): only a page
+		 * touched for the first time faults there (GX_TOUCH). */
+		if (!known && tp != host_main_tp && pthread_self_is_main())
+			__asm__ volatile("msr tpidr_el0, %0" : : "r"(host_main_tp));
+		{
+			extern uint64_t gmem_touch_fp;
+
+			gmem_touch_fp = uc->uc_mcontext.regs[29];
+		}
+		fixed = gmem_fault(addr, access, pc, uc->uc_mcontext.regs[30]);
 		__asm__ volatile("msr tpidr_el0, %0" : : "r"(tp));
 		if (fixed)
 			return;
 	}
 	put_hex("gx: fault, signal ", sig);
 	put_hex("  address ", (uint64_t)info->si_addr);
+	{
+		int state = 0, access = 0;
+		const char *why = gmem_fault_refused((uint64_t)info->si_addr, &state, &access);
+
+		if (why) {
+			write(2, "  refused: ", 11);
+			write(2, why, strlen(why));
+			put_hex(", page state ", (uint64_t)state);
+		}
+	}
 	put_hex("  pc      ", pc);
 	if (kind) {
 		put_hex(kind == 2 ? "  image   " : "  arena   ", base);
@@ -1106,6 +1237,21 @@ static void on_fault(int sig, siginfo_t *info, void *uctx)
 	put_hex("  sp      ", uc->uc_mcontext.sp);
 	for (int i = 0; i < 9; i++)
 		put_hex("  x       ", uc->uc_mcontext.regs[i]);
+	if (kind) {
+		/* Who last gave up code around pc: with put_hex(), like the rest
+		 * here (host_log() formats and takes a lock, and this is a
+		 * signal handler on the guest's thread pointer). */
+		uint64_t from, len, gpc, glr;
+
+		if (gmem_code_given_up_last(pc, &from, &len, &gpc, &glr)) {
+			put_hex("  code given up there, from ", from);
+			put_hex("    length ", len);
+			put_hex("    by pc  ", gpc);
+			put_hex("    lr     ", glr);
+		} else {
+			write(2, "  no code given up there\n", 25);
+		}
+	}
 	if (kind && export_spec) {
 		/* The guest died in its own code, so the kernel is in order:
 		 * back on this thread's host thread pointer, what the guest
@@ -1295,6 +1441,7 @@ static void *report_memory(void *arg)
 			pthread_mutex_unlock(&records_lock);
 		}
 		gmem_report();
+		faults_report();
 		gx_report_kernel_memory();
 		gx_report_threads();
 	}
@@ -1450,8 +1597,12 @@ int main(int argc, char **argv)
 		fprintf(stderr, "gx: cannot open the Wayland display\n");
 		return 1;
 	}
+	__asm__ volatile("mrs %0, tpidr_el0" : "=r"(host_main_tp));
+	host_main_tid = (pid_t)syscall(SYS_gettid);
+	own_signal_stack();
+	gx_diag = getenv("GX_DIAG") || getenv("GX_MEM_REPORT");
 	sa.sa_sigaction = on_fault;
-	sa.sa_flags = SA_SIGINFO;
+	sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
 	sigaction(SIGSEGV, &sa, NULL);
 	sigaction(SIGBUS, &sa, NULL);
 	sigaction(SIGILL, &sa, NULL);

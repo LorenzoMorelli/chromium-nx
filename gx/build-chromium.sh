@@ -34,7 +34,8 @@ FULL_FLAGS="--no-sandbox --single-process --no-zygote --ozone-platform=wayland -
 # Where its address bar is, for gx (-A).
 FULL_ADDRESS=225,46,1150,80
 
-if [ ! -e "$IMAGE" ] || [ "$0" -nt "$IMAGE" ] || [ $CHROMIUM -nt "$IMAGE" ]; then
+if [ ! -e "$IMAGE" ] || [ "$0" -nt "$IMAGE" ] || [ $CHROMIUM -nt "$IMAGE" ] ||
+	[ "$OUT/sysroot/lib/libgxvideo.so" -nt "$IMAGE" ]; then
 	echo "== root filesystem"
 	rm -rf "$ROOT"
 	# The image is mounted read-only: gx mounts memory filesystems on
@@ -200,7 +201,7 @@ if [ "${1:-}" = full ]; then
 	[ -z "${GX_FRESH:-}" ] || rm -f "$OUT/profile-pc.ext4"
 	[ -e "$OUT/profile-pc.ext4" ] || cp "$OUT/profile.ext4" "$OUT/profile-pc.ext4" || exit 1
 	exec timeout ${GX_TIMEOUT:-300} $QEMU "$OUT/gx" ${GX_TRACE:+-t} -n -w -b -A $FULL_ADDRESS \
-		-p "$OUT/profile-pc.ext4" -e LD_PRELOAD=/lib/libgxvideo.so \
+		-p "$OUT/profile-pc.ext4" -e LD_PRELOAD=${GX_PRELOAD-/lib/libgxvideo.so} \
 		-e XDG_RUNTIME_DIR=/run -e WAYLAND_DISPLAY=wayland-0 "$OUT/chromium-full-switch.ext4" \
 		/usr/lib/chromium/chromium $FULL_FLAGS $gpu ${GX_JS---js-flags=--jitless} \
 		"${@:-file:///usr/share/gx/page.html}"
