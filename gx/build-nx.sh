@@ -215,7 +215,13 @@ if [ -e "$PC_OUT/chromium-full-switch.ext4" ] && [ -e "$PC_OUT/chromium-full.cmd
 	F="-w -b -c3 @chromium-full.ext4 =profile.ext4 $(cat "$PC_OUT/chromium-full.cmd")"
 	# Chromium's own user agent (desktop Linux): told it is a phone, sites
 	# like Netflix and the Chrome Web Store send it to their "unsupported" page.
+	# The one in use (runs 121-125): low-end mode for its savings, with
+	# V8's limit raised from the 272 MB it gives (it is told 512 MB) and
+	# without V8's memory reducer, whose full collections of a page's live
+	# heap stalled the page for seconds and freed next to nothing.
+	JS="--js-flags=\"--max-old-space-size=400 --no-memory-reducer\""
 	{
+		echo "[Chromium GPU, low-end mode, GPU memory 64 MB, Skia cache 32 MB, JS heap up to 400 MB, no memory reducer] $F --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu --enable-low-end-device-mode $JS --force-gpu-mem-available-mb=64 --skia-resource-cache-limit-mb=32 https://www.google.com/"
 		echo "[Chromium, the whole browser (GPU)] $F --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu https://www.google.com/"
 		[ -n "${DEV:-}" ] || echo "[Chromium NX (chromium-shell, GPU)] -w -b @chromium.ext4 /usr/lib/chromium/chromium-shell --no-sandbox --single-process --no-zygote --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu --ozone-platform=wayland --enable-spatial-navigation --remote-debugging-pipe https://www.google.com/"
 		echo "[Chromium, the whole browser (no GPU)] $F --disable-gpu https://www.google.com/"
