@@ -182,6 +182,28 @@ static uint64_t leaf_sum(const struct pleaf *l)
 	return sum;
 }
 static uint64_t leaves_now, leaves_peak;   /* for the report */
+/*
+ * The leaves and their copies come out of a block taken when gx starts and
+ * never given back: runs 120 and 127 found 16 bytes of a leaf written over
+ * (8fdc4613cc4abecf 0..., 00000000 ffffffff 0...), the shape of what the GPU
+ * writes back (a fence's or a query's report), as if into memory that was
+ * freed and then given to the leaf. Memory nothing had before cannot be
+ * written to late. Past LEAF_RESERVE, from the heap as before.
+ */
+#define LEAF_RESERVE 1024
+static struct pleaf *leaf_reserve;
+static uint64_t leaf_reserve_used;
+
+static struct pleaf *leaf_alloc(void)
+{
+	static int said;
+
+	if (leaf_reserve && leaf_reserve_used < 2 * LEAF_RESERVE)
+		return &leaf_reserve[leaf_reserve_used++];
+	if (!said++)
+		host_log("gx: the pages' table has used its reserve: leaves from the heap now\n");
+	return calloc(1, sizeof(struct pleaf));
+}
 static uint64_t maps_generation;   /* see gmem_maps_text() */
 
 static inline uint8_t PS(uint64_t p)
@@ -199,8 +221,8 @@ static struct pleaf *leaf_for(uint64_t p)
 
 	if (l)
 		return l;
-	l = calloc(1, sizeof(*l));
-	pshadow[i] = calloc(1, sizeof(*l));
+	l = leaf_alloc();
+	pshadow[i] = leaf_alloc();
 	if (!l || !pshadow[i]) {
 		host_log("gx: no memory for the state of the guest's pages\n");
 		abort();
@@ -384,6 +406,8 @@ static int any_hole(uint64_t first, uint64_t n)
 int gmem_init(void)
 {
 	size_t size = GX_ARENA_SIZE;
+
+	leaf_reserve = calloc(2 * LEAF_RESERVE, sizeof(struct pleaf));
 
 	/* As much as asked for if the host has it, less otherwise: programs
 	 * that reserve a lot will find out. */

@@ -431,6 +431,36 @@ static void place_popup(const struct positioner *q, int32_t x, int32_t y, int32_
 
 static void keyboard_focus(void);
 
+/* The window that has the screen's input and the keyboard: the newest. A page
+ * that opens a popup window gets a second one, on top; when it goes, the
+ * one under it has them again (it was left without either: no page took a
+ * touch or a key any more). gone: the main window was just destroyed. */
+static void set_main(uint32_t id, int gone)
+{
+	if (id == main_surface)
+		return;
+	if (keyboard_inside && main_surface && !gone)
+		event(keyboard_id, 2, "uu", serial++, main_surface);   /* wl_keyboard.leave */
+	keyboard_inside = 0;
+	main_surface = id;
+	keyboard_focus();
+}
+
+static void main_gone(uint32_t id)
+{
+	uint32_t next = 0;
+
+	for (uint32_t i = 1; i < MAX_OBJECTS; i++)
+		if (i != id && objects[i].type == T_SURFACE && objects[i].toplevel && objects[i].configured)
+			next = i;   /* the newest that is left */
+	if (gx_diag)
+		host_log("gx: wayland: window %u went, %s\n", id, next ? "the one under it has the screen" : "none is left");
+	main_surface = 0;
+	keyboard_inside = 0;
+	if (next)
+		set_main(next, 1);
+}
+
 /* The window is the screen, whatever it asks to be: maximized (1), which is
  * what makes a browser drop the margin it draws its shadow in, and active
  * (4); full-screen (2) while it asks for that, which is a page that wants
@@ -451,9 +481,10 @@ static void commit(uint32_t id)
 
 	if (surface->toplevel && !surface->configured) {
 		surface->configured = 1;
-		main_surface = id;
+		if (gx_diag && main_surface)
+			host_log("gx: wayland: another window opens over the first (a popup of a page)\n");
+		set_main(id, 0);
 		configure_window(surface);
-		keyboard_focus();
 	}
 	/* Every surface is on the one screen, the window's and the ones laid
 	 * over it (subsurfaces, popups) alike. */
@@ -715,7 +746,7 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 	case T_SURFACE:
 		if (opcode == 0) {            /* destroy */
 			if (id == main_surface)
-				main_surface = 0;
+				main_gone(id);
 			if (popup_of(id))
 				popup_gone(popup_of(id));
 			delete_id(id);
@@ -882,6 +913,8 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 		break;
 	case T_TOPLEVEL:
 		if (opcode == 0) {
+			if (o->surface < MAX_OBJECTS && objects[o->surface].toplevel == id)
+				objects[o->surface].toplevel = 0;
 			delete_id(id);
 		} else if (opcode >= 9 && opcode <= 12 && o->surface < MAX_OBJECTS &&
 			   objects[o->surface].configured) {

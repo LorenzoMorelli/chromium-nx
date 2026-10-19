@@ -76,6 +76,13 @@ static const char page_script[] =
 	"(f=='canPlayType'?'':false):g.apply(this,arguments)},g)}"
 	"not(window.MediaSource,'isTypeSupported');not(window.ManagedMediaSource,'isTypeSupported');"
 	"not(HTMLMediaElement.prototype,'canPlayType');"
+	/* A page's popup window opens as a tab: gx shows one window, a second
+	 * one covers it whole (a page with no tabs or address of its own), a
+	 * dialog in it holds every page of the browser (one process), and
+	 * when it goes the first one had lost the input (run 126). Only
+	 * noopener and noreferrer are kept of what the page asked. */
+	"var wo=window.open;if(wo)window.open=nat(function open(u,n,f){var k=typeof f=='string'&&f.match(/noopener|noreferrer/g);"
+	"return wo.call(this,u,n,k?k.join(','):undefined)},wo);"
 	"var mc=navigator.mediaCapabilities,di=mc&&mc.decodingInfo;"
 	"if(di)mc.decodingInfo=nat(function(c){var v=c&&c.video;"
 	"if(v&&(no.test(v.contentType)||v.height>720||v.framerate>30))"
@@ -318,6 +325,12 @@ static void handle_window_message(const char *message)
 		send_command(id, "Page.addScriptToEvaluateOnNewDocument", params);
 		snprintf(params, sizeof(params), "{\"expression\":\"%s\"}", script);
 		send_command(id, "Runtime.evaluate", params);
+		/* A page that waits for its debugger goes on: one opened by
+		 * another (window.open) did, though it said it did not, and
+		 * with one process for all of them every page waited with it,
+		 * "Debugger paused in another tab" on each (run 126; on the
+		 * bench the new tab stayed at about:blank without this). */
+		send_command(id, "Runtime.runIfWaitingForDebugger", "{}");
 		/* The first page has the keyboard from the start, not the
 		 * address above it. */
 		if (!__atomic_fetch_add(&page_count, 1, __ATOMIC_SEQ_CST))
