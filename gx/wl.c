@@ -92,6 +92,11 @@ static int has_keymap;
 /* The client's clipboard: the wl_data_source it last set as the selection,
  * the kind of text it offers (0: none), and a count of the times it changed. */
 static uint32_t selection, selection_changes;
+/* A drag the client started (wl_data_device.start_drag): a long press on an
+ * image or a link. There is nowhere else to drop it, so it is cancelled when
+ * the finger lifts; the browser then shows its menu for what was pressed
+ * (with its TouchDragAndContextMenu feature). Its wl_data_source, or 0. */
+static uint32_t drag_source;
 static char selection_mime[48];
 /* The kind of text each of the last few data sources offers, by id. */
 static char source_mime[8][48];
@@ -132,6 +137,22 @@ static uint32_t main_buffer;              /* the window's picture: kept until th
 static uint8_t *canvas;                   /* the screen when there are popups */
 static uint32_t touch_surface;            /* what the finger went down on */
 static int32_t touch_dx, touch_dy;
+
+/*
+ * A finger held still on the page is the right button: the browser's menu
+ * for what is under it (save the picture, copy the link...). Chromium on
+ * Linux makes a long touch a selection or a drag, never that menu. Held
+ * LONG_PRESS_NS within LONG_PRESS_SLOP pixels of where it went down, the
+ * touch is cancelled and the pointer clicks there with its right button.
+ */
+#define LONG_PRESS_NS 600000000ULL
+#define LONG_PRESS_SLOP 12
+static struct {
+	uint64_t since;     /* when the finger went down; 0: no long press to come */
+	int x, y;
+	int done;           /* it was one: the lifting of the finger is not told */
+} long_press;
+
 
 /* The kernel's socket structures, which LKL's headers do not have. */
 struct wl_msghdr {
@@ -310,6 +331,8 @@ static void compose(void)
 	took = host_now_ns() - start;
 	if (!frames++ || gx_trace)
 		host_log("gx: wayland: picture %d, %dx%d\n", frames, buffer->width, buffer->height);
+	if (frames == 1)
+		gx_mark("the first picture (shared memory)");
 	/* How smooth it is, every five seconds something was shown. */
 	if (!count_since)
 		count_since = start;
@@ -969,11 +992,15 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 		} else if (opcode == 1) {
 			if (id == selection)
 				selection = 0;
+			if (id == drag_source)
+				drag_source = 0;
 			delete_id(id);
 		}
 		break;
 	case T_DATA_DEVICE:
-		if (opcode == 1) {            /* set_selection: something was copied */
+		if (opcode == 0) {            /* start_drag(source, origin, icon, serial) */
+			drag_source = w[0];
+		} else if (opcode == 1) {     /* set_selection: something was copied */
 			if (selection && selection != w[0] && selection < MAX_OBJECTS &&
 			    objects[selection].type == T_DATA_SOURCE)
 				event(selection, 2, "");   /* cancelled */
@@ -1089,6 +1116,35 @@ void wl_address_bar(int left, int top, int right, int bottom)
 static uint64_t address_touched;
 static int edit_is_address;
 
+static void long_press_check(uint64_t now)
+{
+	uint32_t ms = (uint32_t)(now / 1000000);
+
+	/* now is when the loop woke, which can be before the finger came
+	 * down in this same turn of it. */
+	if (!long_press.since || now < long_press.since || now - long_press.since < LONG_PRESS_NS ||
+	    !pointer_id || touch_surface != main_surface)
+		return;
+	long_press.since = 0;
+	long_press.done = 1;
+	if (touch_id) {
+		event(touch_id, 4, "");   /* wl_touch.cancel */
+	}
+	if (!pointer_inside) {
+		pointer_inside = 1;
+		event(pointer_id, 0, "uuff", serial++, main_surface, long_press.x, long_press.y);
+	} else {
+		event(pointer_id, 2, "uff", ms, long_press.x, long_press.y);   /* motion */
+	}
+	if (objects[pointer_id].version >= 5)
+		event(pointer_id, 5, "");   /* frame */
+	for (int state = 1; state >= 0; state--) {
+		event(pointer_id, 3, "uuuu", serial++, ms, 0x111, state);   /* BTN_RIGHT */
+		if (objects[pointer_id].version >= 5)
+			event(pointer_id, 5, "");
+	}
+}
+
 static void input(const struct cdp_input *in, uint32_t ms)
 {
 	if (!main_surface)
@@ -1113,14 +1169,30 @@ static void input(const struct cdp_input *in, uint32_t ms)
 			      in->y - touch_dy);
 			event(touch_id, 3, "");   /* frame */
 		}
+		long_press.since = host_now_ns();
+		long_press.x = in->x;
+		long_press.y = in->y;
+		long_press.done = 0;
 		break;
 	case CDP_TOUCH_MOVE:
+		if (abs(in->x - long_press.x) + abs(in->y - long_press.y) > LONG_PRESS_SLOP)
+			long_press.since = 0;
+		if (long_press.done)
+			break;
 		if (touch_id) {
 			event(touch_id, 2, "uiff", ms, 0, in->x - touch_dx, in->y - touch_dy);
 			event(touch_id, 3, "");
 		}
 		break;
 	case CDP_TOUCH_UP:
+		long_press.since = 0;
+		if (long_press.done) {
+			long_press.done = 0;
+			break;
+		}
+		if (drag_source && drag_source < MAX_OBJECTS && objects[drag_source].type == T_DATA_SOURCE)
+			event(drag_source, 2, "");   /* wl_data_source.cancelled */
+		drag_source = 0;
 		if (touch_id) {
 			event(touch_id, 1, "uui", serial++, ms, 0);
 			event(touch_id, 3, "");
@@ -1195,6 +1267,15 @@ static void input(const struct cdp_input *in, uint32_t ms)
  * the program is ended without it if it does not.
  */
 static int close_wanted, client_gone;
+
+/* How long the client has to go once told; GX_CLOSE_S, on the bench, to see
+ * how long it would take (the console grants ~15 s in all). */
+static uint64_t close_ns(void)
+{
+	const char *s = getenv("GX_CLOSE_S");
+
+	return s && atoi(s) > 0 ? (uint64_t)atoi(s) * 1000000000ULL : CLOSE_NS;
+}
 
 void wl_close(void)
 {
@@ -1375,6 +1456,7 @@ static void wl_thread(void *arg)
 		return;
 	}
 	host_log("gx: wayland: a client is here\n");
+	gx_mark("the browser has a window");
 	host_thread_drawing();
 	create(1, T_DISPLAY, 1);
 	for (;;) {
@@ -1402,16 +1484,22 @@ static void wl_thread(void *arg)
 			break;
 		}
 		edit_step(now);
+		long_press_check(now);
 		frame_tick(now);
 		if (__atomic_load_n(&close_wanted, __ATOMIC_SEQ_CST) && !closing_since) {
 			struct object *window = &objects[main_surface < MAX_OBJECTS ? main_surface : 0];
 
 			closing_since = now ? now : 1;
-			host_log("gx: wayland: closing: %s\n", window->toplevel ? "the window is told" : "the window has no toplevel yet");
-			if (window->toplevel)
-				event(window->toplevel, 1, "");   /* xdg_toplevel.close */
+			/* As the session's end, which saves and ends at once (see
+			 * gx_end_session()); the window's close if that cannot be. */
+			if (gx_end_session()) {
+				host_log("gx: wayland: closing: %s\n",
+					 window->toplevel ? "the window is told" : "the window has no toplevel yet");
+				if (window->toplevel)
+					event(window->toplevel, 1, "");   /* xdg_toplevel.close */
+			}
 		}
-		if (closing_since && now - closing_since > CLOSE_NS) {
+		if (closing_since && now - closing_since > close_ns()) {
 			host_log("gx: wayland: the client did not close by itself\n");
 			leave();
 		}

@@ -56,6 +56,7 @@
 #include "wl.h"
 #include "glwin.h"
 #include "video.h"
+#include "gfuse.h"
 
 /* Where everything is on the SD card: the root image next to the program, the
  * log, and programs.txt if there is to be a menu. */
@@ -3264,6 +3265,27 @@ static int cached_request(struct lkl_blk_req *req)
 	return status;
 }
 
+/*
+ * Whether the profile is to be read ahead now: once the browser's first page
+ * has loaded, or 30 s after the start if it never says so. Before that the
+ * card is the browser's: run 138, the window came at 9.0 s while 231 MB of
+ * profile were read ahead in 9.8 s, beside the browser's own program and
+ * files being read from the same card (the browser reads what it needs of
+ * its profile anyway, piece by piece, as it starts).
+ */
+static int read_ahead_now(void)
+{
+	static int started;
+
+	if (started)
+		return 1;
+	if (!gx_first_page_loaded && host_now_ns() - gx_started_ns < 30000000000ULL)
+		return 0;
+	started = 1;
+	pcache.ahead_started = armGetSystemTick();
+	return 1;
+}
+
 /* The writer: the dirty pieces to the card, oldest first, and when there are
  * none for a second, the card's own buffers flushed. */
 static void profile_writer(void *arg)
@@ -3280,7 +3302,7 @@ static void profile_writer(void *arg)
 		while (pcache.head == pcache.tail && pcache.running) {
 			pcache.idle = 1;
 			condvarWakeAll(&pcache.done);
-			if (pcache.next_wanted < pcache.count) {
+			if (pcache.next_wanted < pcache.count && read_ahead_now()) {
 				/* Nothing to write: a piece in use read ahead. Off
 				 * the lock while the card is read: the kernel's
 				 * requests must not wait for it. */
@@ -3314,6 +3336,7 @@ static void profile_writer(void *arg)
 					host_log("gx: the profile's disk is in memory: %u MB read ahead in %lu.%lu s\n",
 						 (unsigned)((u64)ahead * PIECE >> 20), (unsigned long)(took / 1000000000),
 						 (unsigned long)(took / 100000000 % 10));
+					gx_mark("the profile is in memory");
 					mutexLock(&pcache.lock);
 				}
 				continue;
@@ -4371,6 +4394,7 @@ static void run(void *arg)
 	long params[6] = { LKL_CLOCK_REALTIME, (long)&now };
 	int ret, net_id = -1, disk_id = -1, profile_id = -1;
 
+	gx_started_ns = host_now_ns();
 	host_log("gx: starting the kernel (%s)\n", KERNEL_ARGS);
 	/* Where LKL's virtio devices tell the kernel they exist. */
 	lkl_host_ops.virtio_devices = lkl_virtio_devs;
@@ -4426,6 +4450,7 @@ static void run(void *arg)
 		host_exit(1);
 	}
 	kernel_up = 1;
+	gx_mark("the kernel runs");
 	/* The kernel has no clock to read the date from and starts in 1970. */
 	lkl_syscall(__lkl__NR_clock_settime, params);
 	if (net_id >= 0)
@@ -4475,6 +4500,7 @@ static void run(void *arg)
 			host_exit(1);
 		}
 		host_log("gx: root is %s\n", root_image_name);
+		gx_mark("the disks are mounted");
 	} else {
 		host_log("gx: copying %s\n", GX_DIR "/sysroot");
 		if (import_tree(GX_DIR "/sysroot", ""))
@@ -4483,6 +4509,12 @@ static void run(void *arg)
 	populate_root();
 	if (profile_mounted)
 		unlock_profile();
+	/* The browser's downloads, extensions and temporary files on the
+	 * card, in the homebrew's folder: the profile's disk is small, and kept in memory. */
+	if (browser && profile_mounted && !gfuse_browser_folders(GX_DIR))
+		guest_env[3] = "TMPDIR=" GFUSE_TMPDIR;
+	else if (browser && profile_mounted)
+		gfuse_browser_folders_off();
 	if (cpu_count)
 		gx_set_cpus(cpu_count);
 	/* Descriptors 0-2 are the console; keep the kernel from handing those
@@ -4500,6 +4532,7 @@ static void run(void *arg)
 	if (wayland && wl_start())
 		host_log("gx: cannot open the Wayland display\n");
 	host_log("gx: running %s\n\n", guest_argv[0]);
+	gx_mark("the program starts");
 	gx_exec(guest_argv[0], guest_argc, guest_argv, guest_env);
 	host_exit(1);
 }
@@ -4707,6 +4740,8 @@ static void watchdog(void *arg)
 			nat_report();
 			wl_report();
 		}
+		/* The card's folders (gfuse.c): one line, when they were used. */
+		gfuse_report();
 		{
 			/* The process's memory as the kernel counts it, and the heap
 			 * that is left to the host itself (Mesa's textures and the
@@ -4973,7 +5008,8 @@ int main(int argc, char **argv)
 		wl_close();
 		for (int i = 0; i < 800 && !finished && !faulted && !wl_closed(); i++)
 			svcSleepThread(10000000ULL);
-		host_log("gx: the browser %s\n", wl_closed() ? "closed by itself" : "did not close in 8 s");
+		host_log("gx: the browser %s\n", finished ? "ended" : wl_closed() ? "closed by itself" :
+			 faulted ? "stopped on a fault" : "did not close in 8 s");
 		sync_log();
 		svcSleepThread(200000000ULL);
 	}

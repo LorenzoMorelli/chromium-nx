@@ -355,6 +355,12 @@ int glwin_swap(void *dpy, void *surface)
 	if (!w)
 		return -1;
 	measure(w);
+	{
+		static int first;
+
+		if (!first++)
+			gx_mark("the first picture (GPU)");
+	}
 	if (gx_diag && !w->presented++)
 		host_log("gx: gl: wl_surface %u presents for the first time, %dx%d, at %lu ms\n", w->id, w->width,
 			 w->height, (unsigned long)(host_now_ns() / 1000000));

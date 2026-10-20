@@ -99,6 +99,22 @@ static const char page_script[] =
 	"v=v.filter(function(x){return!no.test(x.contentType||'')&&!tall(x.contentType||'',720)});"
 	"return v.length?Object.assign({},c,{videoCapabilities:v}):null}).filter(Boolean);"
 	"return l.length?ka.call(this,k,l):Promise.reject(new DOMException('Unsupported keySystem or supportedConfigurations.','NotSupportedError'))},ka)"
+	/* The Chrome Web Store installs through an API of its own
+	 * (webstorePrivate), which Chromium in one process does not give its
+	 * pages: "Add to Chrome" stays greyed. The button is given back and
+	 * fetches the extension's package from Google, which Chromium installs
+	 * after asking (the policy made in build-chromium.sh allows it, coming
+	 * from the store). The extension is the one of the page at the time. */
+	";if(location.host=='chromewebstore.google.com'){"
+	"var xi=function(){var m=/\\/detail\\/(?:[^\\/]+\\/)?([a-p]{32})/.exec(location.pathname);return m&&m[1]};"
+	"new MutationObserver(function(){if(xi())document.querySelectorAll('button[disabled]').forEach(function(b){"
+	"if(/Chrome/.test(b.textContent)){b.disabled=false;b.__gx=1}})})"
+	".observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:['disabled']});"
+	"document.addEventListener('click',function(v){var b=v.target.closest&&v.target.closest('button'),i=xi();"
+	"if(!b||!b.__gx||!i)return;v.preventDefault();v.stopImmediatePropagation();"
+	"location.href='https://clients2.google.com/service/update2/crx?response=redirect&prodversion='"
+	"+(/Chrome\\/([\\d.]+)/.exec(navigator.userAgent)||[0,'154.0.0.0'])[1]"
+	"+'&acceptformat=crx3&x=id%3D'+i+'%26installsource%3Dondemand%26uc'},true)}"
 	"})()";
 static char session[128];   /* the page we are attached to, once we are */
 
@@ -299,7 +315,14 @@ static void json_escape(char *out, size_t room, const char *text)
  * is passed on to wl.c. */
 static void handle_window_message(const char *message)
 {
+	static int loaded;
 	char id[128];
+
+	if (!loaded && strstr(message, "\"method\":\"Page.loadEventFired\"")) {
+		loaded = 1;
+		gx_first_page_loaded = 1;
+		gx_mark("the first page is loaded");
+	}
 
 	if (strstr(message, "\"method\":\"Target.attachedToTarget\"")) {
 		char script[4096], params[4300];
@@ -643,7 +666,12 @@ static void cdp_thread(void *arg)
 			 * has heard that we want them. */
 			if (!page_count && waited++ % 50 == 0)
 				send_command("", "Target.setAutoAttach", "{\"autoAttach\":true,"
-					     "\"waitForDebuggerOnStart\":false,\"flatten\":true}");
+					     "\"waitForDebuggerOnStart\":false,\"flatten\":true,"
+					     /* Pages only: an extension's service worker with
+					      * a debugger on it is kept alive by it, and the
+					      * browser's extensions crashed at closing on that
+					      * (a freed record in extensions' ProcessManager). */
+					     "\"filter\":[{\"type\":\"page\",\"exclude\":false},{\"exclude\":true}]}");
 			switch (__atomic_exchange_n(&page_action, CDP_NONE, __ATOMIC_SEQ_CST)) {
 			case CDP_BACK:
 				snprintf(params, sizeof(params), "{\"expression\":\"if(%s)history.back()\"}", seen);

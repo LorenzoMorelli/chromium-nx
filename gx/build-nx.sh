@@ -23,8 +23,8 @@ DIST=$SRC/dist-nx
 PC_OUT=${PC_OUT:-/work/gx-out}
 PC_SYSROOT=$PC_OUT/sysroot
 CROSS=aarch64-none-elf-
-# UNIX: AF_UNIX sockets and socketpair(), as in build-lkl.sh.
-OPTIONS="UNIX TIMERFD SIGNALFD FILE_LOCKING INOTIFY_USER ADVISE_SYSCALLS"
+# UNIX: AF_UNIX sockets and socketpair(), and the others as in build-lkl.sh.
+OPTIONS="UNIX TIMERFD SIGNALFD FILE_LOCKING INOTIFY_USER ADVISE_SYSCALLS FUSE_FS"
 # And without these, as in build-lkl.sh: threads of the kernel nothing here
 # uses, out of the 96 an application may have.
 WITHOUT="XFS_FS BTRFS_FS BLK_DEV_NVME NVME_CORE IPV6"
@@ -36,8 +36,11 @@ if [ ! -d "$LINUX" ]; then
 	git clone -q file:///work/linux "$LINUX"
 fi
 for opt in $OPTIONS; do
-	grep -q "^CONFIG_$opt=y" "$LINUX/arch/lkl/configs/defconfig" ||
+	if ! grep -q "^CONFIG_$opt=y" "$LINUX/arch/lkl/configs/defconfig"; then
 		echo "CONFIG_$opt=y" >>"$LINUX/arch/lkl/configs/defconfig"
+		# The kernel is to be made again with it.
+		rm -f "$LKL/lib/lkl.o" "$LINUX/.config"
+	fi
 done
 for opt in $WITHOUT; do
 	if ! grep -q "^# CONFIG_$opt is not set" "$LINUX/arch/lkl/configs/defconfig"; then
@@ -65,7 +68,7 @@ git -C "$LINUX" apply --reverse --check "$SRC/lkl-cpu-priority.patch" 2>/dev/nul
 if [ ! -e "$LKL/lib/lkl.o" ]; then
 	# Not all the processors (JOBS to say how many): the kernel's build
 	# at full width has frozen the PC it runs on.
-	nice -n 15 make -C "$LKL" CROSS_COMPILE=$CROSS -j"${JOBS:-6}" "$LKL/lib/lkl.o" >"$OUT/kernel.log" 2>&1 ||
+	nice -n 15 make -C "$LKL" CROSS_COMPILE=$CROSS -j"${JOBS:-4}" "$LKL/lib/lkl.o" >"$OUT/kernel.log" 2>&1 ||
 		{ tail -n 40 "$OUT/kernel.log"; exit 1; }
 fi
 for opt in $OPTIONS; do
@@ -121,7 +124,7 @@ CFLAGS="-g -O2 -Wall -ffunction-sections $ARCH -D__SWITCH__ -DGX_ARENA_SIZE=(512
 	-I$DEVKITPRO/libnx/include -I$PORTLIBS/include -I$OUT/include -I$SRC/nx -I$SRC \
 	-iquote $OUT/lkl"
 objs=
-for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gpool.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/host_nx.c "$SRC"/nx/bigheap.c \
+for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gpool.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/gfuse.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/host_nx.c "$SRC"/nx/bigheap.c \
 	"$OUT"/gl_table.c "$SRC"/../nro/source/nx_host.c "$OUT"/lkl/iomem.c "$OUT"/lkl/jmp_buf.c \
 	"$OUT"/lkl/utils.c "$OUT"/lkl/virtio.c "$OUT"/lkl/virtio_net.c "$OUT"/lkl/virtio_blk.c \
 	"$OUT"/lkl/net.c "$OUT"/lkl/fs.c; do

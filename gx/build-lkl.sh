@@ -10,15 +10,18 @@ LINUX=${LINUX:-/work/linux}
 CROSS=aarch64-linux-gnu-
 # UNIX: AF_UNIX sockets and socketpair(), which curl's resolver thread needs.
 # The others are what Chromium expects of any Linux: timerfd, signalfd, file
-# locks, inotify, and fadvise/madvise.
-OPTIONS="UNIX TIMERFD SIGNALFD FILE_LOCKING INOTIFY_USER ADVISE_SYSCALLS"
+# locks, inotify, and fadvise/madvise. FUSE_FS: folders of the host's (the
+# SD card's) in the guest, served by gfuse.c.
+OPTIONS="UNIX TIMERFD SIGNALFD FILE_LOCKING INOTIFY_USER ADVISE_SYSCALLS FUSE_FS"
 # What LKL's defconfig has and gx has no use for. Each of these keeps threads
 # of the kernel waiting, every one of them a thread of the host, and Horizon
 # gives an application 96 threads in all: a browser needs most of them.
 WITHOUT="XFS_FS BTRFS_FS BLK_DEV_NVME NVME_CORE IPV6"
 
 cd "$LINUX"
-build() { make -C tools/lkl CROSS_COMPILE=$CROSS -j"$(nproc)" >/tmp/lkl-build.log 2>&1 ||
+# Not all the processors (JOBS to say how many): a build at full width has
+# frozen the PC it runs on.
+build() { nice -n 15 make -C tools/lkl CROSS_COMPILE=$CROSS -j"${JOBS:-4}" >/tmp/lkl-build.log 2>&1 ||
 	{ tail -n 40 /tmp/lkl-build.log; exit 1; }; }
 
 # gx's changes to the kernel, once: fewer threads of its own (lkl-threads.patch).

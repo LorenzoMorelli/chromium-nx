@@ -22,6 +22,7 @@
 #define GX_PROT_WRITE 2
 #define GX_PROT_EXEC 4
 #define GX_MAP_SHARED 0x01
+#define GX_MAP_PRIVATE 0x02
 #define GX_MAP_FIXED 0x10
 #define GX_MAP_ANONYMOUS 0x20
 #define GX_MAP_FIXED_NOREPLACE 0x100000
@@ -63,6 +64,7 @@ struct gx_thread {
 	 * first arguments, for gx_report_threads(). */
 	volatile long nr;
 	volatile uint64_t args[4];
+	volatile uint64_t guest_fp;   /* its x29 then: who called, for the report */
 	/* For the same report: what the host knows the thread as, the name the
 	 * guest gave it, and what it had used when last reported. */
 	uint64_t host_id;
@@ -181,6 +183,16 @@ extern int gx_trace;
  * off unless asked for ("#diag" in programs.txt, GX_DIAG=1 on the PC). What
  * a crash or a hang needs to be told is said whatever this is. */
 extern int gx_diag;
+/* How the start goes: gx_started_ns is when the program began (host_now_ns();
+ * on the console, once it was chosen in the menu), and gx_mark() logs one
+ * line "gx: start: <what> at <s>" for each step, once. */
+extern uint64_t gx_started_ns;
+void gx_mark(const char *what);
+/* Set by cdp.c when the browser's first page has loaded: what can wait until
+ * the start is over waits for it (the profile's read ahead). */
+extern volatile int gx_first_page_loaded;
+/* The browser asked to end as at SIGTERM (see gsys.c); 0 if it was. */
+int gx_end_session(void);
 /* How many processors the guest is told about; to be called once the kernel
  * runs and its /sys is mounted, before the guest starts. One by default. */
 void gx_set_cpus(int count);

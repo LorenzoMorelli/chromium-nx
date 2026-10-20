@@ -33,6 +33,15 @@ struct gx_tp_slot gx_tp_tab[GX_MAX_THREADS] = {
 struct gx_thread *gx_main_thread;
 int gx_trace;
 int gx_diag;
+uint64_t gx_started_ns;
+volatile int gx_first_page_loaded;
+
+void gx_mark(const char *what)
+{
+	uint64_t ms = (host_now_ns() - gx_started_ns) / 1000000;
+
+	host_log("gx: start: %s at %lu.%lu s\n", what, (unsigned long)(ms / 1000), (unsigned long)(ms / 100 % 10));
+}
 
 static int cpus = 1;
 
@@ -846,6 +855,31 @@ static void report_thread(struct gx_thread *t, uint64_t elapsed)
 	else
 		host_log("syscall %ld(%#lx, %#lx, %#lx)\n", nr, (unsigned long)t->args[0],
 			 (unsigned long)t->args[1], (unsigned long)t->args[2]);
+	if (gx_diag && nr >= 0) {
+		/* Who called, for a thread that waits: by the frame records,
+		 * from pages the guest has and may read. */
+		uint64_t fp = t->guest_fp;
+		char line[400];
+		size_t used = 0;
+
+		for (int i = 0; i < 10 && fp && !(fp & 7); i++) {
+			int st = gmem_page_state(fp), st2 = gmem_page_state(fp + 8);
+			uint64_t ret, base = 0;
+
+			if (st < 0 || st2 < 0 || (st & 0xc1) != 0xc1 || (st2 & 0xc1) != 0xc1)
+				break;
+			ret = ((const uint64_t *)fp)[1] & 0xffffffffffffULL;   /* without its signature (PAC) */
+			if (!ret || used > sizeof(line) - 24)
+				break;
+			used += snprintf(line + used, sizeof(line) - used, " %#lx",
+					 (unsigned long)(gmem_describe(ret, &base) == 2 ? ret - base : ret));
+			if (((const uint64_t *)fp)[0] <= fp)
+				break;
+			fp = ((const uint64_t *)fp)[0];
+		}
+		if (used)
+			host_log("       called from (offsets in their image):%s\n", line);
+	}
 }
 
 void gx_report_kernel_memory(void)
@@ -1101,6 +1135,51 @@ void gx_report_calls(void)
 	report_file_calls();
 }
 
+/*
+ * Tells the browser that the session is ending, as SIGTERM would: Chromium's
+ * handler only writes the signal's number into a pipe, which its thread
+ * "CrShutdownDetector" reads, and it then saves what it must (preferences,
+ * cookies, "exited cleanly") and ends at once (chrome::SessionEnding()),
+ * without taking itself apart. Its own way of closing does not get that far
+ * in one process: it stops on a CHECK or a freed record of the extensions'
+ * (run 139: what the user changed in the last seconds was lost, an extension
+ * removed came back). gx delivers no signals; it writes into the pipe. The
+ * pipe's other end is found by its name in /proc/self/fd. Returns 0 if told.
+ */
+int gx_end_session(void)
+{
+	char want[64], link[64], path[32];
+	int sig = 15, read_fd = -1;
+
+	for (int i = 0; i < GX_MAX_THREADS && read_fd < 0; i++)
+		if (thread_used[i] && !strncmp(threads[i].name, "CrShutdownDetec", 15) && threads[i].nr == 63)
+			read_fd = (int)threads[i].args[0];
+	if (read_fd < 0)
+		return -1;
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", read_fd);
+	long n = lkl_sys_readlink(path, want, sizeof(want) - 1);
+
+	if (n <= 0)
+		return -1;
+	want[n] = 0;
+	for (int fd = 0; fd < 1024; fd++) {
+		if (fd == read_fd)
+			continue;
+		snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+		n = lkl_sys_readlink(path, link, sizeof(link) - 1);
+		if (n <= 0)
+			continue;
+		link[n] = 0;
+		if (strcmp(link, want) || (lkl_sys_fcntl(fd, LKL_F_GETFL, 0) & LKL_O_ACCMODE) != LKL_O_WRONLY)
+			continue;
+		if (lkl_sys_write(fd, (char *)&sig, sizeof(sig)) != sizeof(sig))
+			return -1;
+		host_log("gx: the browser is told that the session ends (SIGTERM, fd %d)\n", fd);
+		return 0;
+	}
+	return -1;
+}
+
 void gx_report_threads(void)
 {
 	/* The first table: since the first thread. */
@@ -1129,6 +1208,8 @@ long gx_do_syscall(struct gx_frame *f)
 	for (int i = 0; i < 4; i++)
 		self->args[i] = f->x[i];
 	self->nr = f->x[8];
+	/* tramp.S keeps x29 past the frame (736 + 56 bytes in). */
+	self->guest_fp = *(const uint64_t *)((const char *)f + 792);
 	self->syscalls++;
 	if (!self->host_id)
 		self->host_id = host_thread_self();

@@ -36,6 +36,7 @@
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -47,6 +48,7 @@
 #include "wl.h"
 #include "glwin.h"
 #include "video.h"
+#include "gfuse.h"
 
 static void export_file(void);
 static const char *export_spec;
@@ -989,17 +991,21 @@ int host_ask_text(char *text, size_t room)
 }
 
 /* The same for the window of a Chromium that has one (wl.c): the pixels as
- * they are, in files a viewer opens (PPM). Not all of them: they are large. */
+ * they are, in files a viewer opens (PPM). Not all of them: they are large;
+ * but one at least every 2 s, or a dialog that is drawn a few times only
+ * (an extension's "Add ...?") would never be seen. */
 void host_present(const uint8_t *pixels, int width, int height, int stride)
 {
 	static int count;
+	static uint64_t saved;
 	const char *dir = getenv("GX_FRAMES");
 	char path[1024];
 	FILE *f;
 
 	count++;
-	if (!dir || (count > 40 && count % 20))
+	if (!dir || (count > 40 && count % 20 && host_now_ns() - saved < 2000000000ULL))
 		return;
+	saved = host_now_ns();
 	snprintf(path, sizeof(path), "%s/frame-%04d.ppm", dir, count);
 	f = fopen(path, "wb");
 	if (!f)
@@ -1021,6 +1027,7 @@ void host_present(const uint8_t *pixels, int width, int height, int stride)
  * The user is a script, one action per line, each with the time it happens
  * at in milliseconds after the first look:
  *   <ms> tap <x> <y> | drag <x1> <y1> <x2> <y2> | scroll <dy> | back | reload
+ *   <ms> down <x> <y> | up <x> <y> (a finger held: a long press)
  *   <ms> nav <url> | text <words> | enter | quit
  */
 int host_input(struct cdp_input *in)
@@ -1073,6 +1080,10 @@ int host_input(struct cdp_input *in)
 	memset(queue, 0, sizeof(queue));
 	if (sscanf(action, "tap %d %d", &x1, &y1) == 2) {
 		queue[queued++] = (struct cdp_input){ CDP_TOUCH_DOWN, x1, y1, "" };
+		queue[queued++] = (struct cdp_input){ CDP_TOUCH_UP, x1, y1, "" };
+	} else if (sscanf(action, "down %d %d", &x1, &y1) == 2) {
+		queue[queued++] = (struct cdp_input){ CDP_TOUCH_DOWN, x1, y1, "" };
+	} else if (sscanf(action, "up %d %d", &x1, &y1) == 2) {
 		queue[queued++] = (struct cdp_input){ CDP_TOUCH_UP, x1, y1, "" };
 	} else if (sscanf(action, "drag %d %d %d %d", &x1, &y1, &x2, &y2) == 4) {
 		queue[queued++] = (struct cdp_input){ CDP_TOUCH_DOWN, x1, y1, "" };
@@ -1237,6 +1248,33 @@ static void on_fault(int sig, siginfo_t *info, void *uctx)
 	put_hex("  sp      ", uc->uc_mcontext.sp);
 	for (int i = 0; i < 9; i++)
 		put_hex("  x       ", uc->uc_mcontext.regs[i]);
+	{
+		/* The calls that led there, by the frame records (x29), as the
+		 * console's report has them; only from pages the guest has and
+		 * may read (committed, readable: gmem's state 0xc1), where a
+		 * load cannot fault again in here. */
+		uint64_t fp = uc->uc_mcontext.regs[29];
+
+		for (int i = 0; i < 12 && fp && !(fp & 7); i++) {
+			int st = gmem_page_state(fp), st2 = gmem_page_state(fp + 8);
+			uint64_t next, ret, ret_base = 0;
+
+			if (st < 0 || st2 < 0 || (st & 0xc1) != 0xc1 || (st2 & 0xc1) != 0xc1) {
+				put_hex("    (frame record not readable, page state ", (uint64_t)st);
+				break;
+			}
+			next = ((uint64_t *)fp)[0];
+			ret = ((uint64_t *)fp)[1] & 0xffffffffffffULL;   /* without its signature (PAC) */
+			if (!ret)
+				break;
+			put_hex("    from   ", ret);
+			if (gmem_describe(ret, &ret_base) == 2)
+				put_hex("      off  ", ret - ret_base);
+			if (next <= fp)
+				break;
+			fp = next;
+		}
+	}
 	if (kind) {
 		/* Who last gave up code around pc: with put_hex(), like the rest
 		 * here (host_log() formats and takes a lock, and this is a
@@ -1424,6 +1462,7 @@ static void *report_memory(void *arg)
 			fclose(f);
 		}
 		host_log("gx: process: %ld MB resident\n", resident * (sysconf(_SC_PAGESIZE) >> 10) >> 10);
+		gfuse_report();
 		/* And the threads: where each is, for a browser that has stopped
 		 * drawing (the report with the pictures never comes then). */
 		gx_report_threads();
@@ -1455,6 +1494,8 @@ int main(int argc, char **argv)
 	};
 	int env_count = 4;
 	struct sigaction sa = { 0 };
+
+	gx_started_ns = host_now_ns();
 	struct stat root;
 	int disk_id = -1, profile_id = -1;
 	int arg = 1, net = 0, net_id = -1, browser = 0, wayland = 0, cpu_count = 0, ret;
@@ -1518,6 +1559,8 @@ int main(int argc, char **argv)
 	}
 	if (!ret)
 		ret = lkl_start_kernel("mem=512M loglevel=0");
+	if (!ret)
+		gx_mark("the kernel runs");
 	if (ret) {
 		fprintf(stderr, "gx: the kernel did not start (%d)\n", ret);
 		return 1;
@@ -1577,6 +1620,13 @@ int main(int argc, char **argv)
 	populate_root();
 	if (profile_mounted)
 		unlock_profile();
+	/* The browser's downloads, extensions and temporary files in the
+	 * folder GX_SD names, if it does: the card's on the console. */
+	if (browser && profile_mounted && getenv("GX_SD") && getenv("GX_SD")[0] &&
+	    !gfuse_browser_folders(getenv("GX_SD")))
+		guest_env[3] = "TMPDIR=" GFUSE_TMPDIR;
+	else if (browser && profile_mounted)
+		gfuse_browser_folders_off();
 	if (cpu_count)
 		gx_set_cpus(cpu_count);
 	/* Descriptors 0-2 are the host console; keep the kernel from handing
@@ -1609,6 +1659,7 @@ int main(int argc, char **argv)
 	sigaction(SIGTRAP, &sa, NULL);
 
 	fflush(NULL);
+	gx_mark("the program starts");
 	gx_exec(argv[arg + 1], argc - arg - 1, argv + arg + 1, guest_env);
 	return 1;
 }

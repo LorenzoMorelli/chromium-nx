@@ -26,13 +26,24 @@ CHROMIUM=/usr/lib/chromium/chromium-headless-shell
 
 # What the whole browser is started with, here and on the console: one process,
 # no helper of its own to report crashes (it would be a process), its profile
-# in /root, and a cache that stays small since the files are in memory.
+# in /root, and a cache that stays small since the files are in memory. A
+# message from a page the browser does not allow is refused and logged, not
+# answered by killing the page's process, which in one process is the whole
+# browser stopping on purpose (run 134: right after an extension install).
+# Its caches on the card (gfuse.c), not in the profile's disk, which is read
+# into memory at every start; and no model of suggestions for the address
+# bar, which it fetches for itself otherwise. No pages of its own interface
+# made ahead in the page's one process (the address bar's list as a web
+# page, the history's side panel): 15 s of the start on the bench, and at
+# closing they were still there ('CHECK(frame_nodes_.empty())').
 FULL_FLAGS="--no-sandbox --single-process --no-zygote --ozone-platform=wayland --user-data-dir=/root/profile \
 --no-first-run --no-default-browser-check --disable-breakpad --disable-crashpad-for-testing --test-type \
 --password-store=basic --disable-background-networking --disable-component-update \
---disk-cache-size=33554432 --media-cache-size=33554432 --disable-quic --hide-crash-restore-bubble --enable-spatial-navigation --remote-debugging-pipe --disable-features=MediaRouter"
-# Where its address bar is, for gx (-A).
-FULL_ADDRESS=225,46,1150,80
+--disk-cache-size=33554432 --media-cache-size=33554432 --disable-quic --hide-crash-restore-bubble --enable-spatial-navigation --remote-debugging-pipe --disable-features=MediaRouter,OmniboxOnDeviceHeadProviderNonIncognito,OmniboxOnDeviceHeadProviderIncognito,PreloadTopChromeWebUI,WebUIOmniboxAimPopup,WebUIOmniboxPopup,WebUIOmniboxFullPopup,JourneysSidePanel --disable-kill-after-bad-ipc --disk-cache-dir=/run/sd/cache"
+# Where its address bar is, for gx (-A): a touch there brings the keyboard.
+# Not to its right end: the bar gets shorter when the extensions' and the
+# downloads' buttons appear beside it, and a touch on those is theirs.
+FULL_ADDRESS=225,46,1050,80
 
 if [ ! -e "$IMAGE" ] || [ "$0" -nt "$IMAGE" ] || [ $CHROMIUM -nt "$IMAGE" ] ||
 	[ "$OUT/sysroot/lib/libgxvideo.so" -nt "$IMAGE" ]; then
@@ -109,6 +120,19 @@ GX_THUNK(gx_audio_drop) GX_THUNK(gx_audio_close)' | tr ' ' '\n' >"$A/host.list"
 	echo "hosts: files dns" >"$ROOT/etc/nsswitch.conf"
 	echo "nameserver 10.0.2.3" >"$ROOT/etc/resolv.conf"
 	echo "0123456789abcdef0123456789abcdef" >"$ROOT/etc/machine-id"
+	# Extensions: the Web Store's own way in is not given to its pages in
+	# one process, so gx's page script (cdp.c) has its button fetch the
+	# package from Google instead; Chromium installs it, after asking, only
+	# from these places and when the store's page asked for it.
+	# Downloads: always in ~/Downloads (the card's downloads/ folder, see
+	# gfuse.c), without asking where: "Save as" would ask with a GTK
+	# window, and there is no GTK here.
+	mkdir -p "$ROOT/etc/chromium/policies/managed"
+	cat >"$ROOT/etc/chromium/policies/managed/gx.json" <<'EOF'
+{"ExtensionInstallSources": ["https://chromewebstore.google.com/*", "https://clients2.google.com/*",
+ "https://clients2.googleusercontent.com/*"],
+ "DownloadDirectory": "/root/Downloads", "PromptForDownloadLocation": false}
+EOF
 	# The key map gx's Wayland display hands out (wl.c), a standard one.
 	if command -v xkbcli >/dev/null; then
 		xkbcli compile-keymap --layout us >"$ROOT/usr/share/gx/keymap.xkb" || exit 1
@@ -193,6 +217,9 @@ if [ "${1:-}" = full ]; then
 	rm -rf "$OUT/chromium-frames"
 	mkdir -p "$OUT/chromium-frames"
 	export GX_FRAMES=$OUT/chromium-frames GX_INPUT=${GX_INPUT:-}
+	# Its downloads, extensions and temporary files in sd/, as on the
+	# console's card (gfuse.c); GX_SD= keeps them in the profile.
+	export GX_SD=${GX_SD-$OUT/sd}
 	# Its profile is kept from one run here to the next; GX_FRESH=1 starts
 	# from an empty one.
 	# GX_GPU=1: drawn with GLES, through ANGLE and gx's libEGL and libGLESv2.
