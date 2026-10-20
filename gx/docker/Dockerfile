@@ -16,7 +16,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     flex bison bc libelf-dev python3 git make rsync cpio ca-certificates file gdb-multiarch curl:arm64 \
     libegl1:arm64 libgles2:arm64 libegl-mesa0:arm64 libgl1-mesa-dri:arm64 libegl-dev:arm64 libgles-dev:arm64 \
     libavcodec-dev:arm64 libavutil-dev:arm64 \
-    chromium:arm64 chromium-headless-shell:arm64 chromium-shell:arm64 fonts-dejavu-core e2fsprogs \
+    chromium:arm64 chromium-headless-shell:arm64 chromium-shell:arm64 fonts-dejavu-core e2fsprogs squashfs-tools \
     libxkbcommon-tools xkb-data \
     && rm -rf /var/lib/apt/lists/*
 # qemu-user from Debian 13 in place of Debian 12's 7.2: that one keeps a record

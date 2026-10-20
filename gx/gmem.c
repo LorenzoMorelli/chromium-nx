@@ -1923,19 +1923,63 @@ static int patch_syscalls(uint64_t addr, uint64_t len, int leave_code)
 	return ret ? ret : patched;
 }
 
+static long read_file_pieces(int fd, uint64_t off, uint8_t *dst, uint64_t len, uint64_t *done_out);
+
+/* What mapping files cost, for the start's report (gmem_file_reads()). */
+static uint64_t file_read_bytes, file_read_ns, file_read_worst_ns, file_read_worst_len;
+static unsigned file_read_calls;
+
+void gmem_file_reads(uint64_t *bytes, uint64_t *ns, unsigned *calls, uint64_t *worst_ns, uint64_t *worst_len)
+{
+	*bytes = file_read_bytes;
+	*ns = file_read_ns;
+	*calls = file_read_calls;
+	*worst_ns = file_read_worst_ns;
+	*worst_len = file_read_worst_len;
+}
+
 static long read_file(int fd, uint64_t off, uint8_t *dst, uint64_t len)
+{
+	uint64_t done = 0, started = host_now_ns(), took;
+	long ret = read_file_pieces(fd, off, dst, len, &done);
+
+	took = host_now_ns() - started;
+	if (gx_diag && done >= (1 << 20)) {
+		char path[32], name[160];
+		long n;
+
+		snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+		n = lkl_sys_readlink(path, name, sizeof(name) - 1);
+		name[n > 0 ? n : 0] = 0;
+		host_log("gx: mapped file read: %s %lu KB at %lu in %lu ms\n", name, (unsigned long)(done >> 10),
+			 (unsigned long)off, (unsigned long)(took / 1000000));
+	}
+	file_read_bytes += done;
+	file_read_ns += took;
+	file_read_calls++;
+	if (took > file_read_worst_ns) {
+		file_read_worst_ns = took;
+		file_read_worst_len = done;
+	}
+	return ret;
+}
+
+static long read_file_pieces(int fd, uint64_t off, uint8_t *dst, uint64_t len, uint64_t *done_out)
 {
 	uint64_t done = 0;
 
 	while (done < len) {
 		long n = lkl_sys_pread64(fd, (char *)dst + done, len - done, off + done);
 
-		if (n < 0)
+		if (n < 0) {
+			*done_out = done;
 			return n;
+		}
 		if (n == 0)
 			break;
 		done += n;
 	}
+	*done_out = done;
 	return 0;
 }
 

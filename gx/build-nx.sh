@@ -24,7 +24,7 @@ PC_OUT=${PC_OUT:-/work/gx-out}
 PC_SYSROOT=$PC_OUT/sysroot
 CROSS=aarch64-none-elf-
 # UNIX: AF_UNIX sockets and socketpair(), and the others as in build-lkl.sh.
-OPTIONS="UNIX TIMERFD SIGNALFD FILE_LOCKING INOTIFY_USER ADVISE_SYSCALLS FUSE_FS"
+OPTIONS="UNIX TIMERFD SIGNALFD FILE_LOCKING INOTIFY_USER ADVISE_SYSCALLS FUSE_FS SQUASHFS SQUASHFS_ZSTD"
 # And without these, as in build-lkl.sh: threads of the kernel nothing here
 # uses, out of the 96 an application may have.
 WITHOUT="XFS_FS BTRFS_FS BLK_DEV_NVME NVME_CORE IPV6"
@@ -206,8 +206,8 @@ if [ -e "$PC_OUT/chromium-switch.ext4" ]; then
 fi
 # The whole browser, what runs: its own image, and chromium-shell and the
 # browser without the GPU in the menu that holding L or R at the start shows.
-if [ -e "$PC_OUT/chromium-full-switch.ext4" ] && [ -e "$PC_OUT/chromium-full.cmd" ]; then
-	cp "$PC_OUT/chromium-full-switch.ext4" "$APP/chromium-full.ext4"
+if [ -e "$PC_OUT/chromium-full-switch.sqfs" ] && [ -e "$PC_OUT/chromium-full.cmd" ]; then
+	cp "$PC_OUT/chromium-full-switch.sqfs" "$APP/chromium-full.sqfs"
 	# Its profile: an empty filesystem, packed, that the program unpacks
 	# next to itself the first time (profile.ext4, which is then the user's:
 	# nothing here replaces it).
@@ -215,7 +215,7 @@ if [ -e "$PC_OUT/chromium-full-switch.ext4" ] && [ -e "$PC_OUT/chromium-full.cmd
 	# -c3: the browser is told of the three processors it runs on. Told of
 	# one (what gx says by default) it decodes video on two threads and
 	# keeps its other pools as small.
-	F="-w -b -c3 @chromium-full.ext4 =profile.ext4 $(cat "$PC_OUT/chromium-full.cmd")"
+	F="-w -b -c3 @chromium-full.sqfs =profile.ext4 $(cat "$PC_OUT/chromium-full.cmd")"
 	# Chromium's own user agent (desktop Linux): told it is a phone, sites
 	# like Netflix and the Chrome Web Store send it to their "unsupported" page.
 	# The one in use (runs 121-125): low-end mode for its savings, with

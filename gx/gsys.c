@@ -36,6 +36,10 @@ int gx_diag;
 uint64_t gx_started_ns;
 volatile int gx_first_page_loaded;
 
+__attribute__((weak)) void host_start_report(void)
+{
+}
+
 void gx_mark(const char *what)
 {
 	uint64_t ms = (host_now_ns() - gx_started_ns) / 1000000;

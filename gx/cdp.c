@@ -322,6 +322,7 @@ static void handle_window_message(const char *message)
 		loaded = 1;
 		gx_first_page_loaded = 1;
 		gx_mark("the first page is loaded");
+		host_start_report();
 	}
 
 	if (strstr(message, "\"method\":\"Target.attachedToTarget\"")) {

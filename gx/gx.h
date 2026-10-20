@@ -193,6 +193,10 @@ void gx_mark(const char *what);
 extern volatile int gx_first_page_loaded;
 /* The browser asked to end as at SIGTERM (see gsys.c); 0 if it was. */
 int gx_end_session(void);
+/* What reading mapped files cost so far (gmem.c), and the host's report of
+ * the start, logged once the first page has loaded (none on some hosts). */
+void gmem_file_reads(uint64_t *bytes, uint64_t *ns, unsigned *calls, uint64_t *worst_ns, uint64_t *worst_len);
+void host_start_report(void);
 /* How many processors the guest is told about; to be called once the kernel
  * runs and its /sys is mounted, before the guest starts. One by default. */
 void gx_set_cpus(int count);

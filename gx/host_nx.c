@@ -2515,6 +2515,50 @@ static void gx_audio_close(void)
 	gx_audio_drop();
 }
 
+/* What making the pages' shaders costs the start (said with the first page
+ * loaded, host_start_report()), and whether some come from a cache of
+ * them instead. */
+static u64 shader_ns, link_ns, binary_ns;
+static unsigned shaders, links, binaries;
+static void (*real_compile_shader)(GLuint);
+static void (*real_link_program)(GLuint);
+static void (*real_program_binary)(GLuint, GLenum, const void *, GLsizei);
+
+static void gl_compile_shader(GLuint shader)
+{
+	u64 start = host_now_ns();
+
+	if (!real_compile_shader)
+		real_compile_shader = gl_raw("glCompileShader");
+	real_compile_shader(shader);
+	__atomic_add_fetch(&shader_ns, host_now_ns() - start, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&shaders, 1, __ATOMIC_RELAXED);
+}
+
+static void gl_link_program(GLuint program)
+{
+	u64 start = host_now_ns();
+
+	if (!real_link_program)
+		real_link_program = gl_raw("glLinkProgram");
+	real_link_program(program);
+	__atomic_add_fetch(&link_ns, host_now_ns() - start, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&links, 1, __ATOMIC_RELAXED);
+}
+
+static void gl_program_binary(GLuint program, GLenum format, const void *binary, GLsizei length)
+{
+	u64 start = host_now_ns();
+
+	if (!real_program_binary)
+		real_program_binary = gl_raw("glProgramBinary");
+	if (!real_program_binary)
+		real_program_binary = gl_raw("glProgramBinaryOES");
+	real_program_binary(program, format, binary, length);
+	__atomic_add_fetch(&binary_ns, host_now_ns() - start, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&binaries, 1, __ATOMIC_RELAXED);
+}
+
 void *host_symbol(const char *name)
 {
 	static const struct {
@@ -2544,6 +2588,10 @@ void *host_symbol(const char *name)
 		{ "glDebugMessageCallbackKHR", gl_debug_message_callback },
 		{ "glGetString", gl_get_string },
 		{ "glGetStringi", gl_get_stringi },
+		{ "glCompileShader", gl_compile_shader },
+		{ "glLinkProgram", gl_link_program },
+		{ "glProgramBinary", gl_program_binary },
+		{ "glProgramBinaryOES", gl_program_binary },
 	};
 
 	if (!strcmp(name, "gx_audio_open"))
@@ -2961,6 +3009,26 @@ static void image_counted(struct image_count *c, u64 started, size_t bytes)
 	c->bytes += bytes;
 	if (took > c->longest)
 		c->longest = took;
+}
+
+/* Once, when the first page has loaded: what the start read from the card,
+ * by the kernel (the root's disk) and by gx for mapped files. */
+void host_start_report(void)
+{
+	uint64_t bytes, ns, worst_ns, worst_len;
+	unsigned calls;
+	struct image_count c = root_image.reads;
+
+	gmem_file_reads(&bytes, &ns, &calls, &worst_ns, &worst_len);
+	host_log("gx: start: the root's disk read %u times, %lu MB in %lu ms (%lu ms at most); "
+		 "mapped files: %lu MB in %u reads, %lu ms (the longest %lu MB in %lu ms)\n",
+		 c.n, (unsigned long)(c.bytes >> 20), (unsigned long)(c.ns / 1000000),
+		 (unsigned long)(c.longest / 1000000), (unsigned long)(bytes >> 20), calls,
+		 (unsigned long)(ns / 1000000), (unsigned long)(worst_len >> 20),
+		 (unsigned long)(worst_ns / 1000000));
+	host_log("gx: start: shaders: %u compiled in %lu ms, %u programs linked in %lu ms, "
+		 "%u from their binaries in %lu ms\n", shaders, (unsigned long)(shader_ns / 1000000),
+		 links, (unsigned long)(link_ns / 1000000), binaries, (unsigned long)(binary_ns / 1000000));
 }
 
 static void image_report_one(struct image *image, char *text, size_t size)
@@ -4384,6 +4452,11 @@ static void run(void *arg)
 {
 	static char *guest_env[] = {
 		"PATH=/bin:/usr/bin", "HOME=/root", "LD_LIBRARY_PATH=/lib", "TMPDIR=/tmp",
+		/* No PulseAudio here: said so, its library gives up at once
+		 * instead of looking for a server and trying to start one (a
+		 * process, which gx cannot make), and the browser goes to ALSA
+		 * (gx's): 2 s of its start on the bench. */
+		"PULSE_SERVER=unix:/run/no-pulseaudio",
 		/* A browser's H.264 goes to the console's decoder (guest/video.c);
 		 * a root without the library says so and goes on. */
 		"LD_PRELOAD=/lib/libgxvideo.so",
@@ -4470,7 +4543,8 @@ static void run(void *arg)
 			ret = lkl_syscall(__lkl__NR_mknodat, mknod_args);
 		if (!ret)
 			ret = lkl_sys_mkdir(mnt, 0755);
-		if (!ret)
+		/* Packed (squashfs, see build-chromium.sh) or not. */
+		if (!ret && lkl_sys_mount((char *)node, (char *)mnt, "squashfs", LKL_MS_RDONLY, NULL))
 			ret = lkl_sys_mount((char *)node, (char *)mnt, "ext4", LKL_MS_RDONLY, NULL);
 		if (!ret && profile_id >= 0) {
 			/* Before the root is the root: its /root is where the
@@ -4658,9 +4732,90 @@ static void report_stuck(void)
  * waits with it. */
 static volatile int kernel_asked, leaving, left;
 
+/* The start, until the first page is loaded (40 s at most): every 2 s, the
+ * threads that had the cores, by name (the kernel's together), and all of
+ * them together. On the bench everything is qemu's: only here does it say
+ * where the start's 14 s between the window and the first picture go. */
+static struct { Handle handle; u64 ns; } boot_cpu[MAX_KNOWN];
+
+static const char *boot_thread_name(int i)
+{
+	for (int j = 0; j < GX_MAX_THREADS; j++) {
+		struct gx_thread *t = gx_tp_tab[j].guest_tp != ~0UL ? gx_tp_tab[j].thread : NULL;
+
+		if (t && t->host_id == known[i].handle && t->name[0])
+			return t->name;
+	}
+	return known[i].what;
+}
+
+static void boot_cpu_sample(void)
+{
+	static u64 last;
+	static int done;
+	struct { const char *name; u64 ns; } by[32];
+	int names = 0, count = known_count < MAX_KNOWN ? known_count : MAX_KNOWN;
+	u64 now = host_now_ns(), total = 0;
+	char text[320];
+	size_t used;
+
+	if (done || !gx_started_ns || now - last < 2000000000ULL)
+		return;
+	for (int i = 0; i < count; i++) {
+		Handle h = known[i].handle;
+		u64 cpu = h ? host_thread_cpu_ns(h) : 0;
+		u64 ran = boot_cpu[i].handle == h && cpu > boot_cpu[i].ns ? cpu - boot_cpu[i].ns : 0;
+		const char *name;
+		int k;
+
+		/* A thread new since the last time ran all its time in it. */
+		if (h && boot_cpu[i].handle != h && last)
+			ran = cpu;
+		boot_cpu[i].handle = h;
+		boot_cpu[i].ns = cpu;
+		if (!ran)
+			continue;
+		total += ran;
+		name = boot_thread_name(i);
+		for (k = 0; k < names && strcmp(by[k].name, name); k++)
+			;
+		if (k == names) {
+			if (names == 32)
+				continue;   /* the total has it */
+			by[names].name = name;
+			by[names++].ns = 0;
+		}
+		by[k].ns += ran;
+	}
+	if (!last) {
+		last = now;
+		return;
+	}
+	used = snprintf(text, sizeof(text), "gx: start: %lu-%lu s, %lu ms of the cores':",
+			(unsigned long)((last - gx_started_ns) / 1000000000ULL),
+			(unsigned long)((now - gx_started_ns) / 1000000000ULL),
+			(unsigned long)(total / 1000000));
+	for (int n = 0; n < 6 && used < sizeof(text) - 1; n++) {
+		int best = -1;
+
+		for (int k = 0; k < names; k++)
+			if (by[k].ns >= 50000000ULL && (best < 0 || by[k].ns > by[best].ns))
+				best = k;
+		if (best < 0)
+			break;
+		used += snprintf(text + used, sizeof(text) - used, " %s/%lu", by[best].name,
+				 (unsigned long)(by[best].ns / 1000000));
+		by[best].ns = 0;
+	}
+	host_log("%s\n", text);
+	last = now;
+	done = gx_first_page_loaded || now - gx_started_ns > 40000000000ULL;
+}
+
 static void kernel_probe(void *arg)
 {
 	for (;;) {
+		boot_cpu_sample();
 		/* Not before the kernel runs: its locks are not there yet, and
 		 * asking took this thread down while the profile was still
 		 * being unpacked. */

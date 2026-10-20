@@ -953,6 +953,18 @@ static void export_file(void)
 		close(out);
 }
 
+/* Once, when the first page has loaded: what mapping files read (gmem.c). */
+void host_start_report(void)
+{
+	uint64_t bytes, ns, worst_ns, worst_len;
+	unsigned calls;
+
+	gmem_file_reads(&bytes, &ns, &calls, &worst_ns, &worst_len);
+	host_log("gx: start: mapped files: %lu MB in %u reads, %lu ms (the longest %lu MB in %lu ms)\n",
+		 (unsigned long)(bytes >> 20), calls, (unsigned long)(ns / 1000000),
+		 (unsigned long)(worst_len >> 20), (unsigned long)(worst_ns / 1000000));
+}
+
 /* ---------- a screen and a user for Chromium (cdp.c) ---------- */
 
 /* There is no screen here: each picture becomes a file, which is enough to
@@ -1491,8 +1503,9 @@ int main(int argc, char **argv)
 {
 	static char *guest_env[32] = {
 		"PATH=/bin:/usr/bin", "HOME=/root", "LD_LIBRARY_PATH=/lib", "TMPDIR=/tmp",
+		"PULSE_SERVER=unix:/run/no-pulseaudio",   /* see host_nx.c */
 	};
-	int env_count = 4;
+	int env_count = 5;
 	struct sigaction sa = { 0 };
 
 	gx_started_ns = host_now_ns();
@@ -1586,7 +1599,10 @@ int main(int argc, char **argv)
 	if (disk_id >= 0) {
 		char mnt[64];
 
-		ret = lkl_mount_dev(disk_id, 0, "ext4", LKL_MS_RDONLY, NULL, mnt, sizeof(mnt));
+		/* Packed (squashfs, see build-chromium.sh) or not. */
+		ret = lkl_mount_dev(disk_id, 0, "squashfs", LKL_MS_RDONLY, NULL, mnt, sizeof(mnt));
+		if (ret)
+			ret = lkl_mount_dev(disk_id, 0, "ext4", LKL_MS_RDONLY, NULL, mnt, sizeof(mnt));
 		if (!ret && profile_id >= 0) {
 			/* Before the root is the root: its /root is where the
 			 * profile goes, and the device's name cannot be made on a

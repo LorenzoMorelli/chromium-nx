@@ -190,11 +190,14 @@ EOF
 			"$SLIM"/usr/lib/chromium/{libvk_swiftshader.so,vk_swiftshader_icd.json,libvulkan.so.1} \
 			"$SLIM"/usr/lib/chromium/{libVkLayer_khronos_validation.so,libtest_trace_processor.so} \
 			"$SLIM"/usr/lib/chromium/*.log
-		size=$(( $(du -sm "$SLIM" | cut -f1) * 21 / 20 + 16 ))
-		rm -f "$OUT/chromium-full-switch.ext4"
-		mke2fs -q -t ext4 -O ^has_journal -d "$SLIM" "$OUT/chromium-full-switch.ext4" "${size}M" || exit 1
+		# Packed (squashfs, zstd, 256 KB blocks): the start reads some
+		# 340 MB of it, and the card gives 65 MB/s (run 141); packed, it
+		# is 40% of that, unpacked by the kernel as it is read.
+		rm -f "$OUT/chromium-full-switch.sqfs" "$OUT/chromium-full-switch.ext4"
+		nice mksquashfs "$SLIM" "$OUT/chromium-full-switch.sqfs" -comp zstd -b 256K -noappend \
+			-quiet -processors "${JOBS:-4}" >/dev/null || exit 1
 		rm -rf "$SLIM"
-		echo "$OUT/chromium-full-switch.ext4: ${size} MB"
+		echo "$OUT/chromium-full-switch.sqfs: $(( $(stat -c %s "$OUT/chromium-full-switch.sqfs") >> 20 )) MB"
 		# Where it keeps what is to last from one run to the next, its
 		# profile: an empty filesystem that gx mounts on /root, read and
 		# written. With a journal, since the console is switched off
@@ -229,7 +232,7 @@ if [ "${1:-}" = full ]; then
 	[ -e "$OUT/profile-pc.ext4" ] || cp "$OUT/profile.ext4" "$OUT/profile-pc.ext4" || exit 1
 	exec timeout ${GX_TIMEOUT:-300} $QEMU "$OUT/gx" ${GX_TRACE:+-t} -n -w -b -A $FULL_ADDRESS \
 		-p "$OUT/profile-pc.ext4" -e LD_PRELOAD=${GX_PRELOAD-/lib/libgxvideo.so} \
-		-e XDG_RUNTIME_DIR=/run -e WAYLAND_DISPLAY=wayland-0 "$OUT/chromium-full-switch.ext4" \
+		-e XDG_RUNTIME_DIR=/run -e WAYLAND_DISPLAY=wayland-0 "$OUT/chromium-full-switch.sqfs" \
 		/usr/lib/chromium/chromium $FULL_FLAGS $gpu ${GX_JS---js-flags=--jitless} \
 		"${@:-file:///usr/share/gx/page.html}"
 fi
