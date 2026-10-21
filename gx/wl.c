@@ -951,6 +951,15 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 			if (opcode >= 11)
 				objects[o->surface].full_screen = opcode == 11;
 			configure_window(&objects[o->surface]);
+		} else if (opcode == 13 && o->surface < MAX_OBJECTS && objects[o->surface].configured) {
+			/* set_minimized: there is nothing to go back to here. The
+			 * browser takes itself for hidden and stops drawing, the
+			 * screen stays as it was (black on the console) until it
+			 * hears otherwise: it is told at once that it is the
+			 * screen again. */
+			if (gx_diag)
+				host_log("gx: wayland: the window asks to be minimized: it stays\n");
+			configure_window(&objects[o->surface]);
 		}
 		break;
 	case T_SUBSURFACE:
@@ -1145,10 +1154,43 @@ static void long_press_check(uint64_t now)
 	}
 }
 
+/*
+ * The three buttons the browser draws in its window's corner (minimize,
+ * maximize, close) do nothing here: the window is the screen, and the cross
+ * would end the browser its own way, the screen left black and the system
+ * saying the application closed abnormally (run 148, also when gx then
+ * ended it as the HOME menu does). A finger on them is not passed on. Only
+ * on the browser's window when it is the only one, not in full screen (no
+ * buttons then): another window's cross (a popup's, an extension's) closes
+ * that window alone.
+ */
+#define BUTTONS_LEFT (WL_SCREEN_WIDTH - 100)
+#define BUTTONS_BOTTOM 41
+
+static int buttons_held;
+
+static int on_buttons(const struct cdp_input *in)
+{
+	int windows = 0;
+
+	if (touch_surface != main_surface || objects[main_surface].full_screen ||
+	    in->x < BUTTONS_LEFT || in->y >= BUTTONS_BOTTOM)
+		return 0;
+	for (int i = 0; i < MAX_OBJECTS; i++)
+		if (objects[i].toplevel && objects[i].configured)
+			windows++;
+	return windows == 1;
+}
+
 static void input(const struct cdp_input *in, uint32_t ms)
 {
 	if (!main_surface)
 		return;
+	if (buttons_held && (in->type == CDP_TOUCH_MOVE || in->type == CDP_TOUCH_UP)) {
+		if (in->type == CDP_TOUCH_UP)
+			buttons_held = 0;
+		return;
+	}
 	switch (in->type) {
 	case CDP_TOUCH_DOWN:
 		/* On the popup that is there, the topmost one, or on the window. */
@@ -1163,6 +1205,10 @@ static void input(const struct cdp_input *in, uint32_t ms)
 				touch_dx = p->x;
 				touch_dy = p->y;
 			}
+		}
+		if (on_buttons(in)) {
+			buttons_held = 1;
+			break;
 		}
 		if (touch_id) {
 			event(touch_id, 0, "uuuiff", serial++, ms, touch_surface, 0, in->x - touch_dx,
