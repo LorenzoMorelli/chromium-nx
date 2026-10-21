@@ -1934,6 +1934,11 @@ static long read_file_pieces(int fd, uint64_t off, uint8_t *dst, uint64_t len, u
 static uint64_t file_read_bytes, file_read_ns, file_read_worst_ns, file_read_worst_len;
 static unsigned file_read_calls;
 
+/* And finding the svcs in the code read (patch_syscalls()), for the same. */
+static uint64_t patch_ns;
+
+uint64_t gmem_patch_ns(void) { return patch_ns; }
+
 void gmem_file_reads(uint64_t *bytes, uint64_t *ns, unsigned *calls, uint64_t *worst_ns, uint64_t *worst_len)
 {
 	*bytes = file_read_bytes;
@@ -3028,7 +3033,11 @@ static long do_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, ui
 	if (prot & GX_PROT_EXEC) {
 		struct image *img;
 
-		if (patch_syscalls(addr, size, fd == unpatched_fd) < 0) {
+		uint64_t patch_started = host_now_ns();
+		int patched = patch_syscalls(addr, size, fd == unpatched_fd);
+
+		patch_ns += host_now_ns() - patch_started;
+		if (patched < 0) {
 			release(addr, size);
 			return -GX_ENOMEM;
 		}

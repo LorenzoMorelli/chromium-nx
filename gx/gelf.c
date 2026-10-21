@@ -138,6 +138,7 @@ int gx_exec(const char *path, int argc, char **argv, char **envp)
 	interp.entry = exe.entry;
 	if (exe.interp[0] && gelf_load(exe.interp, &interp))
 		return -1;
+	gx_mark("the program is read");
 	gmem_set_brk(exe.end);
 
 	stack = gmem_mmap(0, STACK_SIZE, GX_PROT_READ | GX_PROT_WRITE, GX_MAP_ANONYMOUS, -1, 0, NULL);

@@ -199,6 +199,7 @@ int gx_end_session(void);
 /* What reading mapped files cost so far (gmem.c), and the host's report of
  * the start, logged once the first page has loaded (none on some hosts). */
 void gmem_file_reads(uint64_t *bytes, uint64_t *ns, unsigned *calls, uint64_t *worst_ns, uint64_t *worst_len);
+uint64_t gmem_patch_ns(void);   /* finding the svcs in the code mapped, in all */
 void host_start_report(void);
 /* How many processors the guest is told about; to be called once the kernel
  * runs and its /sys is mounted, before the guest starts. One by default. */
@@ -316,5 +317,19 @@ struct host_cond *host_cond_new(void);
 /* Waits at most ns nanoseconds (forever if ns < 0). Returns 0, or 1 on timeout. */
 int host_cond_wait(struct host_cond *c, struct host_lock *l, int64_t ns);
 void host_cond_signal(struct host_cond *c);
+void host_cond_broadcast(struct host_cond *c);
+
+/* readahead.c: a read-only disk read ahead. read_at reads len bytes at off
+ * into buf, returns how many (short at the end) or < 0. */
+typedef long (*ra_read_fn)(void *handle, uint64_t off, void *buf, uint64_t len);
+struct ra_disk;
+struct ra_counts {
+	uint64_t reads, bytes, ns;   /* of the card, ahead included */
+	uint64_t hits, direct, ahead, waits, wait_ns, used;
+};
+struct ra_disk *ra_new(ra_read_fn read_at, void *handle);
+long ra_read(struct ra_disk *d, uint64_t off, void *dst, uint64_t len);   /* 0, or < 0 */
+void ra_get_counts(struct ra_disk *d, struct ra_counts *c);
+void ra_log(struct ra_disk *d);   /* one line in the log, nothing for NULL */
 
 #endif

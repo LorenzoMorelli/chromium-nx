@@ -1970,6 +1970,7 @@ int host_cond_wait(struct host_cond *c, struct host_lock *l, int64_t ns)
 }
 
 void host_cond_signal(struct host_cond *c) { condvarWakeOne(&c->c); }
+void host_cond_broadcast(struct host_cond *c) { condvarWakeAll(&c->c); }
 
 /* ---------- the rest of the host interface ---------- */
 
@@ -3000,6 +3001,32 @@ struct image {
 
 static struct image root_image, profile_image;
 
+/* The root's image read ahead (readahead.c), by positional reads of the card
+ * that threads can make at once (stdio's are one at a time, by its seek). */
+static struct ra_disk *root_ahead;
+static FsFile root_fs_file;
+
+static long root_read_at(void *handle, uint64_t off, void *buf, uint64_t len)
+{
+	u64 got = 0;
+
+	if (R_FAILED(fsFileRead(&root_fs_file, off, buf, len, FsReadOption_None, &got)))
+		return -5;   /* EIO */
+	return got;
+}
+
+static void root_ahead_open(const char *path)
+{
+	FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+	const char *in_sd = strncmp(path, "sdmc:", 5) ? path : path + 5;
+
+	if (!sd || R_FAILED(fsFsOpenFile(sd, in_sd, FsOpenMode_Read, &root_fs_file)))
+		return;
+	root_ahead = ra_new(root_read_at, NULL);
+	if (!root_ahead)
+		fsFileClose(&root_fs_file);
+}
+
 static void image_counted(struct image_count *c, u64 started, size_t bytes)
 {
 	u64 took = armTicksToNs(armGetSystemTick() - started);
@@ -3026,6 +3053,8 @@ void host_start_report(void)
 		 (unsigned long)(c.longest / 1000000), (unsigned long)(bytes >> 20), calls,
 		 (unsigned long)(ns / 1000000), (unsigned long)(worst_len >> 20),
 		 (unsigned long)(worst_ns / 1000000));
+	ra_log(root_ahead);
+	host_log("gx: start: the svcs found in the code in %lu ms\n", (unsigned long)(gmem_patch_ns() / 1000000));
 	host_log("gx: start: shaders: %u compiled in %lu ms, %u programs linked in %lu ms, "
 		 "%u from their binaries in %lu ms\n", shaders, (unsigned long)(shader_ns / 1000000),
 		 links, (unsigned long)(link_ns / 1000000), binaries, (unsigned long)(binary_ns / 1000000));
@@ -3640,6 +3669,20 @@ static int image_request(struct lkl_disk disk, struct lkl_blk_req *req)
 	if (req->type != LKL_DEV_BLK_TYPE_READ &&
 	    (req->type != LKL_DEV_BLK_TYPE_WRITE || image != &profile_image))
 		return LKL_DEV_BLK_STATUS_UNSUP;
+	if (image == &root_image && root_ahead) {
+		u64 started = armGetSystemTick(), off = req->sector * 512;
+		size_t bytes = 0;
+
+		for (int i = 0; i < req->count && status == LKL_DEV_BLK_STATUS_OK; i++) {
+			if (ra_read(root_ahead, off + bytes, req->buf[i].iov_base, req->buf[i].iov_len))
+				status = LKL_DEV_BLK_STATUS_IOERR;
+			bytes += req->buf[i].iov_len;
+		}
+		mutexLock(&image->lock);
+		image_counted(&image->reads, started, bytes);
+		mutexUnlock(&image->lock);
+		return status;
+	}
 	mutexLock(&image->lock);
 	u64 started = armGetSystemTick();
 	size_t bytes = 0;
@@ -4493,6 +4536,7 @@ static void run(void *arg)
 			 * every read (the browser's program is faulted in by
 			 * pages: run 42 stuttered on it). 64 KB is a few ms. */
 			setvbuf(root_image.file, NULL, _IOFBF, 1 << 16);
+			root_ahead_open(path);
 			disk_id = lkl_disk_add(&root_disk);
 		}
 		if (disk_id < 0) {

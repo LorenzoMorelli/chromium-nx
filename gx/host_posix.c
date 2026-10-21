@@ -497,6 +497,7 @@ int host_cond_wait(struct host_cond *c, struct host_lock *l, int64_t ns)
 }
 
 void host_cond_signal(struct host_cond *c) { pthread_cond_signal(&c->c); }
+void host_cond_broadcast(struct host_cond *c) { pthread_cond_broadcast(&c->c); }
 
 /* ---------- console, logging ---------- */
 
@@ -954,6 +955,8 @@ static void export_file(void)
 }
 
 /* Once, when the first page has loaded: what mapping files read (gmem.c). */
+static struct ra_disk *root_ahead;   /* see root_request() */
+
 void host_start_report(void)
 {
 	uint64_t bytes, ns, worst_ns, worst_len;
@@ -963,6 +966,8 @@ void host_start_report(void)
 	host_log("gx: start: mapped files: %lu MB in %u reads, %lu ms (the longest %lu MB in %lu ms)\n",
 		 (unsigned long)(bytes >> 20), calls, (unsigned long)(ns / 1000000),
 		 (unsigned long)(worst_len >> 20), (unsigned long)(worst_ns / 1000000));
+	ra_log(root_ahead);
+	host_log("gx: start: the svcs found in the code in %lu ms\n", (unsigned long)(gmem_patch_ns() / 1000000));
 }
 
 /* ---------- a screen and a user for Chromium (cdp.c) ---------- */
@@ -1414,6 +1419,53 @@ static int net_up(int id)
 /* ---------- the root filesystem ---------- */
 
 static struct lkl_disk root_disk;
+
+/* The root's image read ahead (readahead.c), as on the console: the same
+ * code tried here first. GX_NO_READAHEAD=1: LKL's own reading. */
+static long root_read_at(void *handle, uint64_t off, void *buf, uint64_t len)
+{
+	uint64_t done = 0;
+
+	while (done < len) {
+		ssize_t n = pread(root_disk.fd, (char *)buf + done, len - done, off + done);
+
+		if (n < 0)
+			return -errno;
+		if (!n)
+			break;
+		done += n;
+	}
+	return done;
+}
+
+static int root_capacity(struct lkl_disk disk, unsigned long long *res)
+{
+	struct stat st;
+
+	if (fstat(disk.fd, &st))
+		return -1;
+	*res = st.st_size;
+	return 0;
+}
+
+static int root_request(struct lkl_disk disk, struct lkl_blk_req *req)
+{
+	uint64_t off = req->sector * 512;
+
+	if (req->type == LKL_DEV_BLK_TYPE_FLUSH || req->type == LKL_DEV_BLK_TYPE_FLUSH_OUT)
+		return LKL_DEV_BLK_STATUS_OK;
+	if (req->type != LKL_DEV_BLK_TYPE_READ)
+		return LKL_DEV_BLK_STATUS_UNSUP;
+	for (int i = 0; i < req->count; i++) {
+		if (ra_read(root_ahead, off, req->buf[i].iov_base, req->buf[i].iov_len))
+			return LKL_DEV_BLK_STATUS_IOERR;
+		off += req->buf[i].iov_len;
+	}
+	return LKL_DEV_BLK_STATUS_OK;
+}
+
+static struct lkl_dev_blk_ops root_ops = { .get_capacity = root_capacity, .request = root_request };
+
 /* -p <image>: an ext4 image that is the guest's /root, where what a program
  * keeps from one run to the next goes (a browser's profile). Read and
  * written, unlike the root. */
@@ -1559,6 +1611,9 @@ int main(int argc, char **argv)
 		return 1;
 	if (!ret && S_ISREG(root.st_mode)) {
 		root_disk.fd = open(argv[arg], O_RDONLY);
+		if (root_disk.fd >= 0 && !getenv("GX_NO_READAHEAD") &&
+		    (root_ahead = ra_new(root_read_at, NULL)))
+			root_disk.ops = &root_ops;
 		disk_id = root_disk.fd < 0 ? -1 : lkl_disk_add(&root_disk);
 		if (disk_id < 0) {
 			fprintf(stderr, "gx: cannot use %s as a disk (%d)\n", argv[arg], disk_id);
