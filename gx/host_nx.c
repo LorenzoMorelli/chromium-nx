@@ -3745,6 +3745,7 @@ static void populate_root(void)
 	lkl_sys_mkdir("/dev/shm", 01777);
 	for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++)
 		lkl_sys_mknod(nodes[i].path, LKL_S_IFCHR | 0666, 1 << 8 | nodes[i].minor);
+	gx_seed_kernel_random();
 }
 
 /* ---------- files out of the guest ---------- */
@@ -4737,9 +4738,12 @@ static volatile int kernel_asked, leaving, left;
  * them together. On the bench everything is qemu's: only here does it say
  * where the start's 14 s between the window and the first picture go. */
 static struct { Handle handle; u64 ns; } boot_cpu[MAX_KNOWN];
+static volatile int boot_sampled;   /* the start is over: see kernel_probe() */
 
 static const char *boot_thread_name(int i)
 {
+	if (gx_main_thread && gx_main_thread->host_id == known[i].handle)
+		return "main";
 	for (int j = 0; j < GX_MAX_THREADS; j++) {
 		struct gx_thread *t = gx_tp_tab[j].guest_tp != ~0UL ? gx_tp_tab[j].thread : NULL;
 
@@ -4749,13 +4753,117 @@ static const char *boot_thread_name(int i)
 	return known[i].what;
 }
 
+int main(int argc, char **argv);
+
+/* The host's frame records from fp on, as offsets from main() (the host's
+ * code, the kernel's included: gx.elf says what they are), each read only
+ * if the host's memory there is readable. */
+static size_t host_callers(u64 fp, char *out, size_t room)
+{
+	size_t used = 0;
+
+	out[0] = 0;
+	for (int i = 0; i < 14 && fp && !(fp & 7) && used + 24 < room; i++) {
+		MemoryInfo info;
+		u32 page;
+
+		if (R_FAILED(svcQueryMemory(&info, &page, fp)) || !(info.perm & Perm_R) ||
+		    fp + 16 > info.addr + info.size)
+			break;
+		used += snprintf(out + used, room - used, " %+lx",
+				 (long)(((const u64 *)fp)[1] - (u64)(uintptr_t)main));
+		if (((const u64 *)fp)[0] <= fp)
+			break;
+		fp = ((const u64 *)fp)[0];
+	}
+	return used;
+}
+
+/* Where a thread that had a core to itself for most of the 2 s is: in a
+ * system call (which, on what file, and who called it), and where its
+ * processor is (in the guest's code, or in the host's, the kernel's
+ * included, with the callers). Pausing it costs a few ms, once per 2 s. */
+static void boot_hot_where(Handle h, const char *name, u64 ran)
+{
+	static u64 syscalls_then;
+	static Handle seen;
+	struct gx_thread *t = gx_main_thread && gx_main_thread->host_id == h ? gx_main_thread : NULL;
+	char text[700], from[240];
+	size_t used;
+	ThreadContext ctx;
+	Result rc = 1;
+	u64 base = 0;
+
+	for (int j = 0; j < GX_MAX_THREADS && !t; j++)
+		if (gx_tp_tab[j].guest_tp != ~0UL && gx_tp_tab[j].thread &&
+		    gx_tp_tab[j].thread->host_id == h)
+			t = gx_tp_tab[j].thread;
+	used = snprintf(text, sizeof(text), "gx: start: %s ran %lu ms:", name, (unsigned long)(ran / 1000000));
+	/* Its system calls since the last time: many, a call that returns at
+	 * once and is made again; none, one that does not return. */
+	if (t) {
+		u64 n = t->syscalls;
+
+		if (seen == h)
+			used += snprintf(text + used, sizeof(text) - used, " %lu syscalls,",
+					 (unsigned long)(n - syscalls_then));
+		seen = h;
+		syscalls_then = n;
+	}
+	if (t && t->nr >= 0) {
+		long nr = t->nr;
+
+		used += snprintf(text + used, sizeof(text) - used, " in syscall %ld(%#lx, %#lx, %#lx)", nr,
+				 (unsigned long)t->args[0], (unsigned long)t->args[1], (unsigned long)t->args[2]);
+		/* The calls on a file: which (run 145: a read of 4 bytes). */
+		if (nr == 63 || nr == 64 || nr == 67 || nr == 68 || nr == 17 || nr == 25 || nr == 29 ||
+		    nr == 62 || nr == 80 || nr == 82 || nr == 83)
+			used += snprintf(text + used, sizeof(text) - used, " on %s", gmem_fd_name((long)t->args[0]));
+		if (gx_callers(t->guest_fp, 8, from, sizeof(from)))
+			used += snprintf(text + used, sizeof(text) - used, " from%s", from);
+	}
+	/* Where the host has it now: in the guest's code, or in the host's
+	 * (gx, the kernel), with the host's callers then. */
+	if (R_SUCCEEDED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
+		for (int i = 0; i < 20 && R_FAILED(rc); i++) {
+			rc = svcGetThreadContext3(&ctx, h);
+			if (R_FAILED(rc))
+				svcSleepThread(1000000ULL);
+		}
+		svcSetThreadActivity(h, ThreadActivity_Runnable);
+	}
+	if (R_FAILED(rc)) {
+		used += snprintf(text + used, sizeof(text) - used, " not seen");
+	} else if (gmem_describe(ctx.pc.x, &base) == 2) {
+		u64 lr_base = 0;
+
+		used += snprintf(text + used, sizeof(text) - used, " own code at %#lx, lr %#lx",
+				 (unsigned long)(ctx.pc.x - base),
+				 (unsigned long)(gmem_describe(ctx.lr, &lr_base) == 2 ? ctx.lr - lr_base : ctx.lr));
+		if (gx_callers(ctx.fp, 8, from, sizeof(from)))
+			used += snprintf(text + used, sizeof(text) - used, " from%s", from);
+	} else {
+		used += snprintf(text + used, sizeof(text) - used, " host at %+lx, lr %+lx (from main)",
+				 (long)(ctx.pc.x - (u64)(uintptr_t)main), (long)(ctx.lr - (u64)(uintptr_t)main));
+		if (host_callers(ctx.fp, from, sizeof(from)))
+			used += snprintf(text + used, sizeof(text) - used, " from%s", from);
+	}
+	/* And who has the kernel's processor now, and who had it most in
+	 * the 2 s (run 144: the hot thread was in its scheduler). */
+	nx_kernel_owner(text + used, sizeof(text) - used);
+	host_log("%s\n", text);
+	nx_report_holds();
+}
+
 static void boot_cpu_sample(void)
 {
 	static u64 last;
 	static int done;
 	struct { const char *name; u64 ns; } by[32];
 	int names = 0, count = known_count < MAX_KNOWN ? known_count : MAX_KNOWN;
-	u64 now = host_now_ns(), total = 0;
+	u64 now = host_now_ns(), total = 0, hot_ran = 0;
+	Handle hot = 0;
+	const char *hot_name = NULL;
 	char text[320];
 	size_t used;
 
@@ -4777,6 +4885,11 @@ static void boot_cpu_sample(void)
 			continue;
 		total += ran;
 		name = boot_thread_name(i);
+		if (ran > hot_ran) {
+			hot_ran = ran;
+			hot = h;
+			hot_name = name;
+		}
 		for (k = 0; k < names && strcmp(by[k].name, name); k++)
 			;
 		if (k == names) {
@@ -4808,8 +4921,13 @@ static void boot_cpu_sample(void)
 		by[best].ns = 0;
 	}
 	host_log("%s\n", text);
+	/* Most of the time on one core (run 143: 10 s of the browser's main
+	 * thread after the window, run 142 not): where it is. */
+	if (hot && hot_ran * 10 >= (now - last) * 6)
+		boot_hot_where(hot, hot_name, hot_ran);
 	last = now;
 	done = gx_first_page_loaded || now - gx_started_ns > 40000000000ULL;
+	boot_sampled = done;
 }
 
 static void kernel_probe(void *arg)
@@ -4820,7 +4938,10 @@ static void kernel_probe(void *arg)
 		 * asking took this thread down while the profile was still
 		 * being unpacked. */
 		if (kernel_asked && kernel_up) {
-			gx_report_kernel_memory();
+			/* Not while the start is sampled: asking waits for the
+			 * kernel, and the samples with it (run 143: 8 s). */
+			if (boot_sampled)
+				gx_report_kernel_memory();
 			kernel_asked = 0;
 		}
 		if (leaving && !left) {

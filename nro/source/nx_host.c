@@ -427,6 +427,8 @@ void nx_kernel_owner(char *out, size_t room)
 
 static long holder_call(Handle handle)
 {
+	if (gx_main_thread && gx_main_thread->host_id == handle)
+		return gx_main_thread->nr;
 	for (int i = 0; i < GX_MAX_THREADS; i++)
 		if (gx_tp_tab[i].guest_tp != ~0UL && gx_tp_tab[i].thread &&
 		    gx_tp_tab[i].thread->host_id == handle)

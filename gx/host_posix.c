@@ -1455,6 +1455,7 @@ static void populate_root(void)
 	lkl_sys_mkdir("/dev/shm", 01777);
 	for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++)
 		lkl_sys_mknod(nodes[i].path, LKL_S_IFCHR | 0666, 1 << 8 | nodes[i].minor);
+	gx_seed_kernel_random();
 }
 
 /* GX_MEM_REPORT=<seconds>: the guest's memory in the log every so often, and

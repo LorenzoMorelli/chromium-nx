@@ -1,0 +1,28 @@
+diff --git a/tools/lkl/lib/virtio_blk.c b/tools/lkl/lib/virtio_blk.c
+index d8bf38bf8..81f7e3511 100644
+--- a/tools/lkl/lib/virtio_blk.c
++++ b/tools/lkl/lib/virtio_blk.c
+@@ -82,7 +82,13 @@ int lkl_disk_add(struct lkl_disk *disk)
+ 
+ 	dev->dev.device_id = LKL_VIRTIO_ID_BLOCK;
+ 	dev->dev.vendor_id = 0;
+-	dev->dev.device_features = 0;
++	/* Pages that are not next to each other in one request, up to what a
++	 * request can carry (VIRTIO_REQ_MAX_BUFS less its header and status):
++	 * without it, one page per request, and squashfs, which never lets its
++	 * pages be merged, read the card 4 KB at a time (35000 times at the
++	 * start of the browser, run 142). */
++	dev->dev.device_features = 1ULL << LKL_VIRTIO_BLK_F_SEG_MAX;
++	dev->config.seg_max = htole32(16);
+ 	dev->dev.config_gen = 0;
+ 	dev->dev.config_data = &dev->config;
+ 	dev->dev.config_len = sizeof(dev->config);
+@@ -100,7 +106,7 @@ int lkl_disk_add(struct lkl_disk *disk)
+ 	}
+ 	dev->config.capacity = htole64(capacity / 512);
+ 
+-	ret = virtio_dev_setup(&dev->dev, 1, 32);
++	ret = virtio_dev_setup(&dev->dev, 1, 64);
+ 	if (ret)
+ 		goto out_free;
+ 

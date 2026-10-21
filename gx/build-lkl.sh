@@ -31,6 +31,12 @@ if git apply --check "$SRC/lkl-threads.patch" 2>/dev/null; then
 fi
 git apply --reverse --check "$SRC/lkl-threads.patch" 2>/dev/null ||
 	{ echo "lkl-threads.patch is neither applied nor applicable"; exit 1; }
+# And its disks read more than a page per request (lkl-disk-segments.patch).
+if git apply --check "$SRC/lkl-disk-segments.patch" 2>/dev/null; then
+	git apply "$SRC/lkl-disk-segments.patch"
+fi
+git apply --reverse --check "$SRC/lkl-disk-segments.patch" 2>/dev/null ||
+	{ echo "lkl-disk-segments.patch is neither applied nor applicable"; exit 1; }
 
 # The first build is what creates .config from the defconfig.
 [ -e .config ] || build

@@ -145,6 +145,8 @@ void gmem_report(void);
 int gmem_fault(uint64_t addr, int access, uint64_t pc, uint64_t lr);
 /* For a crash report: the last turns of the unit of compiled code around addr. */
 void gmem_report_turns(uint64_t addr);
+size_t gx_callers(uint64_t fp, int depth, char *out, size_t room);
+const char *gmem_fd_name(long fd);   /* the path it was opened by, or "?" */
 /* Every 30 s: the files with shared mappings and their memory. */
 void gmem_report_shared(void);
 /* Before a syscall: see gmem.c. */
@@ -177,6 +179,7 @@ void gx_report_calls(void);   /* the calls that held the kernel longest */
  * files of its memory filesystems and its network buffers all come out of
  * what it was started with, and it panics when that is gone. */
 void gx_report_kernel_memory(void);
+void gx_seed_kernel_random(void);   /* after /dev/random is there */
 extern int gx_trace;
 /* The log's details (each 10 s: video, audio, the kernel's calls, the
  * pictures' hitches, the threads...; Chromium's measures over DevTools):

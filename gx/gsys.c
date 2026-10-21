@@ -860,30 +860,84 @@ static void report_thread(struct gx_thread *t, uint64_t elapsed)
 		host_log("syscall %ld(%#lx, %#lx, %#lx)\n", nr, (unsigned long)t->args[0],
 			 (unsigned long)t->args[1], (unsigned long)t->args[2]);
 	if (gx_diag && nr >= 0) {
-		/* Who called, for a thread that waits: by the frame records,
-		 * from pages the guest has and may read. */
-		uint64_t fp = t->guest_fp;
+		/* Who called, for a thread that waits. */
 		char line[400];
-		size_t used = 0;
 
-		for (int i = 0; i < 10 && fp && !(fp & 7); i++) {
-			int st = gmem_page_state(fp), st2 = gmem_page_state(fp + 8);
-			uint64_t ret, base = 0;
-
-			if (st < 0 || st2 < 0 || (st & 0xc1) != 0xc1 || (st2 & 0xc1) != 0xc1)
-				break;
-			ret = ((const uint64_t *)fp)[1] & 0xffffffffffffULL;   /* without its signature (PAC) */
-			if (!ret || used > sizeof(line) - 24)
-				break;
-			used += snprintf(line + used, sizeof(line) - used, " %#lx",
-					 (unsigned long)(gmem_describe(ret, &base) == 2 ? ret - base : ret));
-			if (((const uint64_t *)fp)[0] <= fp)
-				break;
-			fp = ((const uint64_t *)fp)[0];
-		}
-		if (used)
+		if (gx_callers(t->guest_fp, 10, line, sizeof(line)))
 			host_log("       called from (offsets in their image):%s\n", line);
 	}
+}
+
+/* Who called, by the guest's frame records from fp on (up to depth), from
+ * pages the guest has and may read: " <offset in its image>..." in out. */
+size_t gx_callers(uint64_t fp, int depth, char *out, size_t room)
+{
+	size_t used = 0;
+
+	out[0] = 0;
+	for (int i = 0; i < depth && fp && !(fp & 7); i++) {
+		int st = gmem_page_state(fp), st2 = gmem_page_state(fp + 8);
+		uint64_t ret, base = 0;
+
+		if (st < 0 || st2 < 0 || (st & 0xc1) != 0xc1 || (st2 & 0xc1) != 0xc1)
+			break;
+		ret = ((const uint64_t *)fp)[1] & 0xffffffffffffULL;   /* without its signature (PAC) */
+		if (!ret || used + 24 > room)
+			break;
+		used += snprintf(out + used, room - used, " %#lx",
+				 (unsigned long)(gmem_describe(ret, &base) == 2 ? ret - base : ret));
+		if (((const uint64_t *)fp)[0] <= fp)
+			break;
+		fp = ((const uint64_t *)fp)[0];
+	}
+	return used;
+}
+
+/*
+ * The kernel's random numbers seeded from the host's, with the credit that
+ * makes them ready. Unseeded, the first read of /dev/urandom (the browser's,
+ * of 4 bytes, right after its window) makes the kernel gather the jitter of
+ * its own timer for some, in a loop around its scheduler that holds the
+ * kernel's one processor: 10 s of the start on the console in runs 140-145,
+ * 0.7 s in run 142 when other interrupts had brought enough by then.
+ */
+static void say_random_bits(const char *when)
+{
+	char text[16] = "?";
+	int fd = lkl_sys_open("/proc/sys/kernel/random/entropy_avail", LKL_O_RDONLY, 0);
+	long n = fd < 0 ? -1 : lkl_sys_read(fd, text, sizeof(text) - 1);
+
+	if (fd >= 0)
+		lkl_sys_close(fd);
+	text[n > 0 ? n : 1] = 0;
+	host_log("gx: the kernel's random bits %s seeding: %s", when, text);
+}
+
+void gx_seed_kernel_random(void)
+{
+	struct {
+		int entropy_count;   /* bits */
+		int buf_size;        /* bytes */
+		uint8_t buf[64];
+	} seed;
+	int fd;
+	long ret;
+
+	if (gx_diag || getenv("GX_DIAG"))   /* the bench says it later */
+		say_random_bits("before");
+	fd = lkl_sys_open("/dev/random", LKL_O_WRONLY, 0);
+
+	seed.entropy_count = sizeof(seed.buf) * 8;
+	seed.buf_size = sizeof(seed.buf);
+	host_random(seed.buf, sizeof(seed.buf));
+	ret = fd < 0 ? fd : lkl_sys_ioctl(fd, 0x40085203 /* RNDADDENTROPY */, (long)&seed);
+	if (fd >= 0)
+		lkl_sys_close(fd);
+	memset(&seed, 0, sizeof(seed));
+	if (ret < 0)
+		host_log("gx: the kernel's random numbers are not seeded (%ld)\n", ret);
+	if (gx_diag || getenv("GX_DIAG"))
+		say_random_bits("after");
 }
 
 void gx_report_kernel_memory(void)

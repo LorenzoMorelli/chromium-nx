@@ -65,6 +65,13 @@ if git -C "$LINUX" apply --check "$SRC/lkl-cpu-priority.patch" 2>/dev/null; then
 fi
 git -C "$LINUX" apply --reverse --check "$SRC/lkl-cpu-priority.patch" 2>/dev/null ||
 	{ echo "lkl-cpu-priority.patch is neither applied nor applicable"; exit 1; }
+# And its disks read more than a page per request (lkl-disk-segments.patch).
+if git -C "$LINUX" apply --check "$SRC/lkl-disk-segments.patch" 2>/dev/null; then
+	git -C "$LINUX" apply "$SRC/lkl-disk-segments.patch"
+	rm -f "$LKL/lib/lkl.o"
+fi
+git -C "$LINUX" apply --reverse --check "$SRC/lkl-disk-segments.patch" 2>/dev/null ||
+	{ echo "lkl-disk-segments.patch is neither applied nor applicable"; exit 1; }
 if [ ! -e "$LKL/lib/lkl.o" ]; then
 	# Not all the processors (JOBS to say how many): the kernel's build
 	# at full width has frozen the PC it runs on.

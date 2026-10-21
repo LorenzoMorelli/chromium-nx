@@ -1786,6 +1786,11 @@ void gmem_fd_closed(long fd)
 		fd_paths[fd][0] = 0;
 }
 
+const char *gmem_fd_name(long fd)
+{
+	return fd >= 0 && fd < MAX_FD_PATHS && fd_paths[fd][0] ? fd_paths[fd] : "?";
+}
+
 void gmem_fd_path(long fd, const char *path)
 {
 	if (fd < 0 || fd >= MAX_FD_PATHS || !path)
