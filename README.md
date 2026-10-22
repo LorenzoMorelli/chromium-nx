@@ -37,25 +37,11 @@ This is experimental software.
 
 Confirmed on a real console:
 
-- Google, Wikipedia and YouTube load and are usable; YouTube videos play.
+- Google, Wikipedia and YouTube load and are usable; YouTube videos play but sometimes crash.
 - GPU rendering and the JIT.
 - Touch, scrolling, text entry with the system keyboard, d-pad focus.
 
-Known problems and limits:
-
-- **Nothing is kept between sessions**: no cookies, no cache, no history.
-- **The interface is `chromium-shell`'s**: four text buttons and an address
-  bar. No tabs, bookmarks, settings page or extensions.
-
-## Install
-
-1. Build (below), or get the three files from someone who did.
-2. Back up `atmosphere/hbl.nsp` on the SD card, then replace it with
-   `gx/dist-hbl/atmosphere/hbl.nsp`.
-3. Copy the folder `gx/dist-nx/switch/chromium-nx/` to `/switch/` on the SD
-   card. It holds `chromium-nx.nro` and `chromium.ext4` (Chromium and the
-   Linux files around it).
-4. Start **Chromium NX** from the Homebrew Menu. It opens google.com.
+Downloads are stored in profile.ext4
 
 The log of the last run is `/switch/chromium-nx/chromium-nx.log`.
 
@@ -137,7 +123,7 @@ before touching hardware.
 ## Layout
 
 - `gx/` — everything described above.
-- `nro/`, `scripts/`, `pc-test/`, `DEVLOG.md` — the original lkl-switch
+- `nro/`, `scripts/`, `pc-test/` — the original lkl-switch
   project this one grew from: its NRO that boots LKL and runs busybox. gx
   reuses its `nro/source/nx_host.c` (LKL's host operations on libnx).
 
