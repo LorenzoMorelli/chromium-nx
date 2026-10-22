@@ -369,6 +369,8 @@ static const char *child(uint64_t node, const char *name)
 static int share_of(const char *path);
 static void failed(const char *what, const char *path, int error);
 static void flush_writes(int s);
+static int gone_share(uint64_t node);
+static int share_fd(int s);
 /* A file being made: its path and descriptor, for its attributes. */
 static const char *creating_path;
 static int creating_fd = -1;
@@ -423,10 +425,18 @@ static int fill_attr(uint64_t node, const char *path, struct attr *a)
 		a->ino = node;
 		return 0;
 	}
-	if (host_stat(path, &st)) {
-		if (errno != ENOENT)
-			failed("stat", path, errno);
-		return linux_error(errno);
+	{
+		int gone = gone_share(node), fd;
+
+		if (gone >= 0) {
+			flush_writes(gone);
+			fd = share_fd(gone);
+		}
+		if (gone >= 0 ? fd < 0 || fstat(fd, &st) : host_stat(path, &st)) {
+			if (errno != ENOENT)
+				failed("stat", path, errno);
+			return linux_error(errno);
+		}
 	}
 	a->size = st.st_size;
 	a->blocks = (st.st_size + 511) / 512;
@@ -564,6 +574,44 @@ static int delete_open(int s, const char *path)
 	shared[s].gone = strdup(aside);
 	shared[s].fd = open(aside, shared[s].writable ? O_RDWR : O_RDONLY);
 	return 0;
+}
+
+/* The open host file of a node that was deleted while open (put aside by
+ * delete_open()), or -1: its name is no more, its descriptor is what tells
+ * its size and takes a new one. Asked by its old name, Blink's anonymous
+ * temporary file answered "no such file", and every write after the first
+ * failed ("DISK: Cannot write to disk", runs 149-157). */
+static int gone_share(uint64_t node)
+{
+	for (int i = 0; i < MAX_FILES; i++)
+		if (shared[i].refs && shared[i].gone && shared[i].node == node)
+			return i;
+	return -1;
+}
+
+/*
+ * A read from a host file: past its end, nothing, as on Linux. The card
+ * refuses one (EIO), and the kernel asks for one when it writes part of a
+ * page of a file it holds more of than the card has yet (its writeback
+ * cache): every write of Blink's to its temporary file failed with it after
+ * the first (runs 149-158: "DISK: Cannot write to disk"). The bench refuses
+ * one too, as the card does.
+ */
+static long host_read(int fd, void *buf, size_t size, uint64_t offset)
+{
+	struct stat st;
+	long n;
+
+#ifndef __SWITCH__
+	if (!fstat(fd, &st) && offset > (uint64_t)st.st_size) {
+		errno = EIO;
+		n = -1;
+	} else
+#endif
+		n = read(fd, buf, size);
+	if (n < 0 && !fstat(fd, &st) && offset >= (uint64_t)st.st_size)
+		return 0;
+	return n;
 }
 
 /* The open host file that is path, or -1. */
@@ -873,10 +921,11 @@ static void handle(const struct in_header *h, const uint8_t *arg)
 			 * not open a file twice for writing. */
 			int s = share_of(path), fd, own = 0;
 
+			if (s < 0)
+				s = gone_share(h->nodeid);
 			flush_writes(s);
 			if (s >= 0) {
-				fd = shared[s].fd >= 0 ? shared[s].fd : open(host_path(path), O_RDWR);
-				own = shared[s].fd < 0;
+				fd = share_fd(s);
 			} else {
 				fd = open(host_path(path), O_RDWR);
 				own = 1;
@@ -1074,7 +1123,7 @@ static void handle(const struct in_header *h, const uint8_t *arg)
 			flush_writes(files[in->fh].share);
 		fd = file_fd(in->fh);
 		if (fd >= 0 && lseek(fd, in->offset, SEEK_SET) >= 0)
-			n = read(fd, out, size);
+			n = host_read(fd, out, size, in->offset);
 		if (n < 0)
 			failed("read", path ? path : "?", errno);
 		reply(h->unique, n < 0 ? linux_error(errno) : 0, out, n < 0 ? 0 : n);
