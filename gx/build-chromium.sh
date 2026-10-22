@@ -230,7 +230,11 @@ if [ "${1:-}" = full ]; then
 	[ -z "${GX_GPU:-}" ] || gpu="--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu"
 	[ -z "${GX_FRESH:-}" ] || rm -f "$OUT/profile-pc.ext4"
 	[ -e "$OUT/profile-pc.ext4" ] || cp "$OUT/profile.ext4" "$OUT/profile-pc.ext4" || exit 1
-	exec timeout ${GX_TIMEOUT:-300} $QEMU "$OUT/gx" ${GX_TRACE:+-t} -n -w -b -A $FULL_ADDRESS \
+	# A browser started with --app (the console's Netflix entry) has no
+	# address bar: the top of the screen is the page's.
+	address=$FULL_ADDRESS
+	case " $* " in *" --app="*) address=0,0,0,0 ;; esac
+	exec timeout ${GX_TIMEOUT:-300} $QEMU "$OUT/gx" ${GX_TRACE:+-t} -n -w -b -A $address \
 		-p "$OUT/profile-pc.ext4" -e LD_PRELOAD=${GX_PRELOAD-/lib/libgxvideo.so} \
 		-e XDG_RUNTIME_DIR=/run -e WAYLAND_DISPLAY=wayland-0 "$OUT/chromium-full-switch.sqfs" \
 		/usr/lib/chromium/chromium $FULL_FLAGS $gpu ${GX_JS---js-flags=--jitless} \

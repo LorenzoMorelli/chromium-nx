@@ -1046,6 +1046,9 @@ void host_present(const uint8_t *pixels, int width, int height, int stride)
  *   <ms> tap <x> <y> | drag <x1> <y1> <x2> <y2> | scroll <dy> | back | reload
  *   <ms> down <x> <y> | up <x> <y> (a finger held: a long press)
  *   <ms> nav <url> | text <words> | enter | quit
+ *   <ms> move <x> <y> | click <x> <y> | rclick <x> <y> (the mouse: the left
+ *        stick, ZL and ZR on the console)
+ *   <ms> key <n> (a key by Linux's number: 103 up, 108 down) | activate (A) | edit (Y)
  */
 int host_input(struct cdp_input *in)
 {
@@ -1108,6 +1111,12 @@ int host_input(struct cdp_input *in)
 			queue[queued++] = (struct cdp_input){ CDP_TOUCH_MOVE, x1 + (x2 - x1) * i / 8,
 							      y1 + (y2 - y1) * i / 8, "" };
 		queue[queued++] = (struct cdp_input){ CDP_TOUCH_UP, x2, y2, "" };
+	} else if (sscanf(action, "move %d %d", &x1, &y1) == 2) {
+		queue[queued++] = (struct cdp_input){ CDP_POINTER, x1, y1, "" };
+	} else if (sscanf(action, "click %d %d", &x1, &y1) == 2) {
+		queue[queued++] = (struct cdp_input){ CDP_CLICK, x1, y1, "" };
+	} else if (sscanf(action, "rclick %d %d", &x1, &y1) == 2) {
+		queue[queued++] = (struct cdp_input){ CDP_RIGHT_CLICK, x1, y1, "" };
 	} else if (sscanf(action, "scroll %d", &y1) == 1) {
 		queue[queued++] = (struct cdp_input){ CDP_SCROLL, 0, y1, "" };
 	} else if (!strcmp(action, "back")) {

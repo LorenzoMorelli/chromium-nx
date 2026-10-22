@@ -151,9 +151,10 @@ elf2nro "$OUT/gx.elf" "$OUT/gx.nro" --nacp="$OUT/gx.nacp" --icon="$SRC/nx/icon.j
 
 echo "== SD card"
 # Everything is in one folder of the card, sdmc:/switch/chromium-nx: the
-# program, Chromium's root image, and the log it writes. Started as it is, it
-# runs Chromium; with DEV=1 the folder also gets programs.txt, a menu of what
-# to run, and the test programs build-pc.sh made.
+# program, Chromium's root image, and the log it writes. programs.txt is the
+# menu of what to run: Chromium and Netflix; with DEV=1 also rawsvc, the test
+# of the Mesosphere patch to run after an Atmosphère update, and the guest
+# programs build-pc.sh made, which it needs.
 APP=$DIST/switch/chromium-nx
 # A log left there from the console is put aside first: all of this is made anew.
 for log in "$APP"/*.log; do
@@ -162,57 +163,7 @@ done
 rm -rf "$DIST"
 mkdir -p "$APP"
 cp "$OUT/gx.nro" "$APP/chromium-nx.nro"
-if [ -n "${DEV:-}" ]; then
-	[ -e "$PC_SYSROOT/bin/hello" ] ||
-		{ echo "run build-pc.sh first: it makes the guest programs"; exit 1; }
-	cp -r "$PC_SYSROOT" "$APP/sysroot"
-	cat >"$APP/programs.txt" <<'EOF'
-# One command per line, offered as a menu. -t traces the syscalls.
-#menu
-/bin/hello
-/bin/threads
-/bin/dl
-/bin/timers
-/bin/rawsvc
-/bin/gles 600
-/bin/net
-/bin/curl -sS -m 60 https://example.com/
--t /bin/hello
-EOF
-fi
-# Chromium, if build-chromium.sh made its root: the one with a window, in the
-# image made for the console (without what only the PC's tests use).
-if [ -e "$PC_OUT/chromium-switch.ext4" ]; then
-	cp "$PC_OUT/chromium-switch.ext4" "$APP/chromium.ext4"
-	[ -z "${DEV:-}" ] || {
-		# A page that changes at every frame and says how many frames a
-		# second the page itself gets (requestAnimationFrame).
-		A='data:text/html,<body%20style="margin:0;background:%23204080;color:white;font:80px%20sans-serif"><div%20id=d%20style="position:absolute;top:300px;width:300px;height:300px;background:linear-gradient(red,lime)"></div><p%20id=o%20style="margin:100px%20200px">...</p><script>t=0;n=0;l=0;function%20f(now){t+=6;n++;if(now-l>=1000){o.textContent=n+"%20frames/s%20in%20the%20page";n=0;l=now}d.style.left=(t%251000)+"px";requestAnimationFrame(f)}requestAnimationFrame(f)</script>'
-		# On gx's Wayland display (wl.c), with the debugging pipe for
-		# what a window does not say (cdp.c).
-		W="-w -b @chromium.ext4 /usr/lib/chromium/chromium-shell --no-sandbox --single-process --no-zygote --disable-gpu --js-flags=--jitless --ozone-platform=wayland --enable-spatial-navigation --remote-debugging-pipe"
-		# The same drawing with the GPU: ANGLE inside Chromium, on the
-		# console's own EGL and GLES through gx's libEGL and libGLESv2.
-		G="${W/--disable-gpu/--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu}"
-		echo "[Chromium GPU: the test page] $G file:///usr/share/gx/page.html"
-		echo "[Chromium GPU: speed test] $G $A"
-		echo "[Chromium GPU: wikipedia.org] $G https://www.wikipedia.org/"
-		echo "[Chromium GPU: google.com] $G https://www.google.com/"
-		# And with V8's compilers: memory writable and executable by
-		# turns (gmem.c) is what they needed.
-		J="${G/ --js-flags=--jitless/}"
-		echo "[Chromium GPU+JIT: speed test] $J $A"
-		echo "[Chromium GPU+JIT: wikipedia.org] $J https://www.wikipedia.org/"
-		echo "[Chromium GPU+JIT: google.com] $J https://www.google.com/"
-		echo "[Chromium GPU+JIT: youtube.com] $J https://www.youtube.com/"
-		echo "[Chromium WINDOW: google.com] $W https://www.google.com/"
-		echo "[Chromium WINDOW: wikipedia.org] $W https://www.wikipedia.org/"
-		echo "[Chromium WINDOW: speed test] $W $A"
-		echo "[Chromium WINDOW: the test page] $W file:///usr/share/gx/page.html"
-	} >>"$APP/programs.txt"
-fi
-# The whole browser, what runs: its own image, and chromium-shell and the
-# browser without the GPU in the menu that holding L or R at the start shows.
+# The whole browser, what runs: its own image, and its entries in the menu.
 if [ -e "$PC_OUT/chromium-full-switch.sqfs" ] && [ -e "$PC_OUT/chromium-full.cmd" ]; then
 	cp "$PC_OUT/chromium-full-switch.sqfs" "$APP/chromium-full.sqfs"
 	# Its profile: an empty filesystem, packed, that the program unpacks
@@ -222,26 +173,31 @@ if [ -e "$PC_OUT/chromium-full-switch.sqfs" ] && [ -e "$PC_OUT/chromium-full.cmd
 	# -c3: the browser is told of the three processors it runs on. Told of
 	# one (what gx says by default) it decodes video on two threads and
 	# keeps its other pools as small.
-	F="-w -b -c3 @chromium-full.sqfs =profile.ext4 $(cat "$PC_OUT/chromium-full.cmd")"
+	CMD=$(cat "$PC_OUT/chromium-full.cmd")
+	F="-w -b -c3 @chromium-full.sqfs =profile.ext4"
 	# Chromium's own user agent (desktop Linux): told it is a phone, sites
 	# like Netflix and the Chrome Web Store send it to their "unsupported" page.
-	# The one in use (runs 121-125): low-end mode for its savings, with
-	# V8's limit raised from the 272 MB it gives (it is told 512 MB) and
-	# without V8's memory reducer, whose full collections of a page's live
-	# heap stalled the page for seconds and freed next to nothing.
-	JS="--js-flags=\"--max-old-space-size=400 --no-memory-reducer\""
+	# The one in use (runs 121-125): drawn with the GPU, low-end mode for its
+	# savings, with V8's limit raised from the 272 MB it gives (it is told
+	# 512 MB) and without V8's memory reducer, whose full collections of a
+	# page's live heap stalled the page for seconds and freed next to nothing.
+	G="--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu --enable-low-end-device-mode --js-flags=\"--max-old-space-size=400 --no-memory-reducer\" --force-gpu-mem-available-mb=64 --skia-resource-cache-limit-mb=32"
 	{
-		echo "[Chromium GPU, low-end mode, GPU memory 64 MB, Skia cache 32 MB, JS heap up to 400 MB, no memory reducer] $F --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu --enable-low-end-device-mode $JS --force-gpu-mem-available-mb=64 --skia-resource-cache-limit-mb=32 https://www.google.com/"
-		echo "[Chromium, the whole browser (GPU)] $F --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu https://www.google.com/"
-		[ -n "${DEV:-}" ] || echo "[Chromium NX (chromium-shell, GPU)] -w -b @chromium.ext4 /usr/lib/chromium/chromium-shell --no-sandbox --single-process --no-zygote --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu --ozone-platform=wayland --enable-spatial-navigation --remote-debugging-pipe https://www.google.com/"
-		echo "[Chromium, the whole browser (no GPU)] $F --disable-gpu https://www.google.com/"
-		# And YouTube's interface for a remote control (sites see a
-		# television), made for weak processors.
-		echo "[YouTube for televisions (GPU)] $F --user-agent=\"Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36 (KHTML, like Gecko) Version/6.0 Chrome/154.0.0.0 TV Safari/537.36\" --use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu https://www.youtube.com/tv"
-	} >"$APP/programs.txt.new"
-	# In front of what is there already: in a DEV build, the test programs.
-	[ ! -e "$APP/programs.txt" ] || cat "$APP/programs.txt" >>"$APP/programs.txt.new"
-	mv "$APP/programs.txt.new" "$APP/programs.txt"
+		echo "#menu"
+		echo "[Chromium] $F $CMD $G https://www.google.com/"
+		# Netflix as an app: the same browser and profile (the login and
+		# Widevine's licences are shared), its window without the
+		# browser's interface, so without an address bar for a touch to
+		# find (-A with an empty box); and without scroll bars, which
+		# stayed by the side of a video out of full screen (run 153).
+		echo "[Netflix] $F -A0,0,0,0 ${CMD#-A* } $G --hide-scrollbars --app=https://www.netflix.com/"
+	} >"$APP/programs.txt"
+fi
+if [ -n "${DEV:-}" ]; then
+	[ -e "$PC_SYSROOT/bin/rawsvc" ] ||
+		{ echo "run build-pc.sh first: it makes the guest programs"; exit 1; }
+	cp -r "$PC_SYSROOT" "$APP/sysroot"
+	echo "[Test: the registers across an invalid svc (the Mesosphere patch)] /bin/rawsvc" >>"$APP/programs.txt"
 fi
 ls -la "$APP"
 echo "copy the contents of gx/dist-nx to the root of the SD card"

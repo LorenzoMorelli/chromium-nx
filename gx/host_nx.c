@@ -4028,10 +4028,21 @@ int host_ask_text(char *text, size_t room)
 	return ask_text("Text", initial, text, room);
 }
 
+/* The mouse's pointer, moved by the left stick: pixels per picture for how
+ * far the stick is pushed, from 1 just past the middle to 15 at the edge. */
+static int pointer_step(int stick)
+{
+	int far = abs(stick) <= 6000 ? 0 : (abs(stick) - 6000) * 100 / (32767 - 6000);
+	int step = far ? 1 + far * far * 14 / 10000 : 0;
+
+	return stick < 0 ? -step : step;
+}
+
 int host_input(struct cdp_input *in)
 {
 	static PadState pad;
 	static int ready, touching, last_x, last_y;
+	static int pointer_x = WL_SCREEN_WIDTH / 2, pointer_y = WL_SCREEN_HEIGHT / 2;
 	static u64 last_scroll;
 	HidTouchScreenState touch = { 0 };
 	HidAnalogStickState left, right;
@@ -4080,7 +4091,8 @@ int host_input(struct cdp_input *in)
 		 * pressed, and text gets the keyboard. */
 		in->type = CDP_ACTIVATE;
 	} else if (wayland && (down & HidNpadButton_Y)) {
-		/* The keyboard, on the address of the window. */
+		/* The keyboard, on the address of the window; in an app
+		 * (Netflix), which has none, the site's front page. */
 		in->type = CDP_KEYBOARD;
 	} else if (wayland && (down & HidNpadButton_Minus)) {
 		/* Full screen and back: F11, the browser's own key for it,
@@ -4095,6 +4107,12 @@ int host_input(struct cdp_input *in)
 		in->type = CDP_KEY;
 		in->x = (down & HidNpadButton_Up) ? 103 : (down & HidNpadButton_Down) ? 108 :
 			(down & HidNpadButton_Left) ? 105 : 106;
+	} else if (wayland && (down & (HidNpadButton_ZL | HidNpadButton_ZR))) {
+		/* The mouse's buttons, where its pointer is: ZL the left one,
+		 * ZR the right one (a page's menu). */
+		in->type = (down & HidNpadButton_ZL) ? CDP_CLICK : CDP_RIGHT_CLICK;
+		in->x = pointer_x;
+		in->y = pointer_y;
 	} else if (wayland && (down & (HidNpadButton_B | HidNpadButton_X))) {
 		/* Nothing: the window has buttons of its own for those. */
 	} else if (down & HidNpadButton_Y) {
@@ -4111,8 +4129,42 @@ int host_input(struct cdp_input *in)
 		 * most one step per picture the screen can show. */
 		left = padGetStickPos(&pad, 0);
 		right = padGetStickPos(&pad, 1);
-		dy = abs(left.y) > abs(right.y) ? left.y : right.y;
-		if (abs(dy) > 6000) {
+		if (wayland && (pointer_step(left.x) || pointer_step(left.y))) {
+			/* With a window, the left stick is the mouse and the
+			 * right one scrolls. */
+			last_scroll = now;
+			pointer_x += pointer_step(left.x);
+			pointer_y -= pointer_step(left.y);
+			pointer_x = pointer_x < 0 ? 0 : pointer_x >= WL_SCREEN_WIDTH ? WL_SCREEN_WIDTH - 1 : pointer_x;
+			pointer_y = pointer_y < 0 ? 0 : pointer_y >= WL_SCREEN_HEIGHT ? WL_SCREEN_HEIGHT - 1 : pointer_y;
+			in->type = CDP_POINTER;
+			in->x = pointer_x;
+			in->y = pointer_y;
+			return 1;
+		}
+		dy = wayland || abs(left.y) <= abs(right.y) ? right.y : left.y;
+		if (wayland) {
+			/* A turn of a wheel: Chromium scrolls 12 pixels for
+			 * each unit (measured). From 1 pixel a picture just
+			 * past the middle to 25 at the edge, 60 to 1500 a
+			 * second; at 5 to 27 units a picture it ran away
+			 * (run 152: the end of a page at a touch). What is
+			 * short of a unit waits for the next picture. */
+			static int unsent;   /* pixels */
+			int far = abs(dy) <= 6000 ? 0 : (abs(dy) - 6000) * 100 / (32767 - 6000);
+
+			if (!far) {
+				unsent = 0;
+			} else {
+				last_scroll = now;
+				unsent += (1 + far * far * 24 / 10000) * (dy > 0 ? -1 : 1);
+				if (unsent / 12) {
+					in->type = CDP_SCROLL;
+					in->y = unsent / 12;
+					unsent -= in->y * 12;
+				}
+			}
+		} else if (abs(dy) > 6000) {
 			last_scroll = now;
 			in->type = CDP_SCROLL;
 			in->y = -dy / 1200;
@@ -4279,9 +4331,17 @@ static int import_tree(const char *host, const char *guest)
 /* ---------- the menu and the run ---------- */
 
 #define MAX_COMMANDS 32
-#define MAX_ARGS 32
+/* The browser's entries have over 32 words: at 32 the last one, the page to
+ * open or Netflix's --app, was dropped (runs 150-151). gx_exec() takes 256
+ * with the environment. */
+#define MAX_ARGS 128
+/* A line of programs.txt: Chromium's is over 1000 characters. At 1024 the
+ * end of it, its V8 and GPU limits and the address, was cut off and became
+ * a command of its own, never run (runs 121-149). */
+#define COMMAND_SIZE 4096
 
-static char commands[MAX_COMMANDS][1024];
+static char commands[MAX_COMMANDS][COMMAND_SIZE];
+static int commands_cut;                /* lines too long, left out: said in the log */
 static int always_menu;                /* programs.txt has a line "#menu" */
 /* And "#cpu 1785", "#gpu 921", "#mem 1600" (MHz) ask for the clocks: the
  * three cores run at 1020 MHz by default, the most is what a game may ask
@@ -4347,9 +4407,17 @@ static int guest_argc;
 static void read_commands(void)
 {
 	FILE *f = fopen(GX_DIR "/programs.txt", "r");
-	char line[1024];
+	char line[COMMAND_SIZE];
 
 	while (f && command_count < MAX_COMMANDS && fgets(line, sizeof(line), f)) {
+		if (!strchr(line, '\n') && !feof(f)) {
+			int c;
+
+			while ((c = fgetc(f)) != EOF && c != '\n')
+				;
+			commands_cut++;
+			continue;
+		}
 		line[strcspn(line, "\r\n")] = 0;
 		if (!strcmp(line, "#menu"))
 			always_menu = 1;
@@ -4423,13 +4491,15 @@ static void set_clocks(void)
 	host_log("gx: clocks:%s\n", text);
 }
 
-/* Returns the command chosen with the d-pad and A, or -1 if the HOME menu
- * asked to close. */
+/* Returns the command chosen with the d-pad and A, or touched, or -1 if the
+ * HOME menu asked to close. */
 static int menu(PadState *pad)
 {
-	int choice = 0, drawn = -1;
+	int choice = 0, drawn = -1, touching = 1;
 
+	hidInitializeTouchScreen();
 	while (appletMainLoop()) {
+		HidTouchScreenState touch = { 0 };
 		u64 down;
 
 		if (drawn != choice) {
@@ -4449,6 +4519,18 @@ static int menu(PadState *pad)
 			drawn = choice;
 		}
 		consoleUpdate(NULL);
+		/* A finger on a line runs it: the commands are from the
+		 * console's third line. A finger already there when the menu
+		 * came does nothing. */
+		if (hidGetTouchScreenStates(&touch, 1) && touch.count) {
+			int line = (int)touch.touches[0].y / consoleGetDefault()->font.tileHeight - 2;
+
+			if (!touching && line >= 0 && line < command_count)
+				return line;
+			touching = 1;
+		} else {
+			touching = 0;
+		}
 		padUpdate(pad);
 		down = padGetButtonsDown(pad);
 		if (down & HidNpadButton_A)
@@ -5217,6 +5299,15 @@ int main(int argc, char **argv)
 	remove(GX_DIR "/chromium-nx-prev.log");
 	rename(GX_DIR "/chromium-nx.log", GX_DIR "/chromium-nx-prev.log");
 	log_file = fopen(GX_DIR "/chromium-nx.log", "w");
+	if (commands_cut)
+		host_log("gx: %d lines of programs.txt are longer than %d characters, and were left out\n",
+			 commands_cut, COMMAND_SIZE - 2);
+	{
+		const char *end = commands[choice][0] == '[' ? strchr(commands[choice], ']') : NULL;
+
+		host_log("gx: the menu's entry %d of %d runs: %.*s\n", choice + 1, command_count,
+			 end ? (int)(end - commands[choice] - 1) : 60, commands[choice] + (end ? 1 : 0));
+	}
 	set_clocks();
 	{
 		u64 mask = 0;
@@ -5234,8 +5325,9 @@ int main(int argc, char **argv)
 	/* Words are cut at spaces; a word in double quotes may have spaces in
 	 * it (a user agent, say), and loses the quotes. */
 	char *cursor = commands[choice];
+	int words_left_out = 0;
 
-	for (char *word; (word = next_word(&cursor)) && guest_argc < MAX_ARGS;) {
+	for (char *word; (word = next_word(&cursor));) {
 		/* Before the program: -t, -b, @<root image>, ><guest file to copy out>. */
 		if (!guest_argc && !strcmp(word, "-t"))
 			gx_trace = 1;
@@ -5257,9 +5349,13 @@ int main(int argc, char **argv)
 			profile_name = word + 1;
 		else if (!guest_argc && word[0] == '>')
 			export_path = word + 1;
-		else
+		else if (guest_argc < MAX_ARGS)
 			guest_argv[guest_argc++] = word;
+		else
+			words_left_out++;
 	}
+	if (words_left_out)
+		host_log("gx: the command has more than %d words: %d left out\n", MAX_ARGS, words_left_out);
 	if (!guest_argc)
 		guest_argv[guest_argc++] = "/bin/hello";
 

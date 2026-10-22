@@ -57,4 +57,4 @@ Chromium under qemu-user with the real gx and LKL: `build-chromium.sh full URL [
 
 - **Plan**: [`docs/plan.md`](docs/plan.md), numbered; update it when an item is closed or a new one appears.
 - **Lessons**: [`docs/lessons.md`](docs/lessons.md): measurements, choices, things tried and dropped (not to be redone), crash classes already seen, tools. Read it before proposing an approach.
-- **Now** (the patch on Atmosphère 1.12.1 works: Netflix with DRM tested on 21 October), in order: cleaning up `programs.txt` and the tests, the "Netflix app" mode, YouTube's error at 60 s, Blink's `DISK: Cannot write to disk` error.
+- **Now** (the patch on Atmosphère 1.12.1 works: Netflix with DRM tested on 21 October), in order: a console run for the cleaned-up `programs.txt` and the "Netflix app" mode (done on the bench, 22 October), the graphical menu, YouTube's error at 60 s, Blink's `DISK: Cannot write to disk` error.

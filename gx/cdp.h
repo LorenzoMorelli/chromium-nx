@@ -24,6 +24,10 @@ enum {
 	CDP_KEY,          /* x: a key pressed and let go, by the number Linux gives it */
 	CDP_ACTIVATE,     /* what has the focus is chosen: edited if it is text, pressed otherwise */
 	CDP_QUIT,
+	CDP_HOME,         /* the front page of the site on the screen */
+	CDP_POINTER,      /* x, y: the mouse pointer moved there */
+	CDP_CLICK,        /* x, y: the mouse's left button, where the pointer is */
+	CDP_RIGHT_CLICK,  /* x, y: its right button */
 };
 
 struct cdp_input {
@@ -44,17 +48,22 @@ int cdp_start(int window);
 
 /* For wl.c. cdp_activate() asks what CDP_ACTIVATE is to do, and returns 0 if
  * there is no one to ask. cdp_wanted() is the answer when it has come, once:
- * CDP_KEYBOARD (also when the user touched some text: no one asked then) or
- * CDP_ENTER, and CDP_NONE the rest of the time. */
+ * CDP_KEYBOARD (also when the user touched some text: no one asked then),
+ * CDP_CLICK at (x, y) of the screen, or CDP_ENTER, and CDP_NONE the rest of
+ * the time. */
 int cdp_activate(void);
-int cdp_wanted(void);
+int cdp_wanted(int *x, int *y);
 /* The user lifted a finger from the page: if it was on text, cdp_wanted()
  * says CDP_KEYBOARD a moment later. */
 void cdp_touched(void);
-/* Has the page go back (CDP_BACK), load again (CDP_RELOAD), or take the
- * keyboard back from the address above it (CDP_NAVIGATE); returns 0 if there
- * is no one to tell. */
+/* Has the page go back (CDP_BACK), load again (CDP_RELOAD), go to its site's
+ * front page (CDP_HOME), or take the keyboard back from the address above it
+ * (CDP_NAVIGATE); returns 0 if there is no one to tell. */
 int cdp_page(int what);
+/* Has the page show pictures all the time (frames 1), for the mouse's
+ * pointer drawn over them, or no more (0); returns 0 if there is no one to
+ * tell. */
+int cdp_pointer(int frames);
 
 /* Pictures shown during the last whole second, for a host that wants to
  * display it. */

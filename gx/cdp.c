@@ -29,6 +29,8 @@ static int window;          /* Chromium shows itself: see cdp_start() */
 static unsigned pressure_sent;   /* see check_memory() */
 static int pressure_id;          /* the id of the last one, for its answer */
 static int ask, wanted, page_action;   /* between wl.c's thread and ours */
+static int wanted_x, wanted_y;         /* where, for a CDP_CLICK wanted */
+static int pointer_action;            /* 1: pictures for the mouse's pointer, 2: no more */
 /* With a window there may be several pages, one per tab, each with a session
  * of its own; they come and go as tabs do. */
 #define MAX_PAGES 16
@@ -52,8 +54,24 @@ static const char page_script[] =
 	"return['text','search','url','email','password','tel','number'].indexOf(e.type)>=0}"
 	"window.__gxText=function(){var a=document.activeElement;"
 	"while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;return ed(a)};"
+	/* Where on the screen what has the focus is to be clicked, for A: the
+	 * middle of it, the window's bar above the page if it has one; ''
+	 * for nothing in particular, or what keys work better on (a list to
+	 * choose from, a frame with a page of its own). A click, not Enter:
+	 * Enter on the button of Netflix's player pressed it and was the
+	 * player's key for the same, paused and played again. */
+	"window.__gxPlace=function(){var a=document.activeElement;"
+	"while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;"
+	"if(!a||a==document.body||a==document.documentElement||a.tagName=='SELECT'||a.tagName=='IFRAME')return'';"
+	"var r=a.getBoundingClientRect(),d=devicePixelRatio,x=(r.left+r.width/2)*d,y=(r.top+r.height/2)*d;"
+	"if(r.width<1||r.height<1||x<0||y<0||x>=innerWidth*d||y>=innerHeight*d)return'';"
+	"return Math.round(x)+','+Math.round(y+screen.height-innerHeight*d)};"
+	/* What has the focus, for the log when the keyboard comes up. */
+	"window.__gxWhat=function(){var a=document.activeElement;"
+	"while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;"
+	"return a?(a.tagName+' '+(a.type||'')+' '+(a.id||'')+(a.isContentEditable?' editable':'')).slice(0,60):'nothing'};"
 	"document.addEventListener('click',function(v){"
-	"if(v.isTrusted&&v.pointerType=='touch'&&window.__gxText())window.__gxTap=Date.now()},true);"
+	"if(v.isTrusted&&(v.pointerType=='touch'||v.pointerType=='mouse')&&window.__gxText())window.__gxTap=Date.now()},true);"
 	/* Video is decoded by the processor here, and VP9 and AV1 cost it far
 	 * more than H.264: a page that asks is told they cannot be played, and
 	 * serves H.264 instead (what the h264ify extension does). */
@@ -198,7 +216,7 @@ static void send_text(const char *text, size_t len)
 /* Sends a command to a session, or to the browser itself if to is "". */
 static void send_command(const char *to, const char *method, const char *params)
 {
-	char text[5000];
+	char text[9000];
 	int n;
 
 	if (to[0])
@@ -209,6 +227,8 @@ static void send_command(const char *to, const char *method, const char *params)
 			     next_id++, method, params);
 	if (n > 0 && n < (int)sizeof(text))
 		send_text(text, n);
+	else
+		host_log("gx: cdp: %s is too long to send, and was left out\n", method);
 }
 
 /* Sends a command to the page (or to the browser before there is a page). */
@@ -311,6 +331,18 @@ static void json_escape(char *out, size_t room, const char *text)
 	out[n] = 0;
 }
 
+/* Why the keyboard comes up, and on what, the first times: it came up on
+ * Netflix with the page's own text in it, the site's name, on no field. */
+static void keyboard_why(const char *why, const char *message)
+{
+	static int told;
+	const char *what = strstr(message, "\"value\":\"gx-");
+
+	what = what ? strchr(what + 12, ':') : NULL;
+	if (told++ < 20 && what)
+		host_log("gx: the keyboard comes up: %s (%.*s)\n", why, (int)strcspn(what + 1, "\""), what + 1);
+}
+
 /* With a window: pages that appear are given the script, and what they say
  * is passed on to wl.c. */
 static void handle_window_message(const char *message)
@@ -326,7 +358,7 @@ static void handle_window_message(const char *message)
 	}
 
 	if (strstr(message, "\"method\":\"Target.attachedToTarget\"")) {
-		char script[4096], params[4300];
+		char script[8192], params[8400];
 		int slot = -1;
 
 		if (!strstr(message, "\"type\":\"page\"") ||
@@ -365,13 +397,26 @@ static void handle_window_message(const char *message)
 		for (int i = 0; i < MAX_PAGES; i++)
 			if (!strcmp(pages[i], id))
 				pages[i][0] = 0;
-	} else if (strstr(message, "\"value\":\"gx-tap-text\"")) {
+	} else if (strstr(message, "\"value\":\"gx-tap-text:")) {
+		keyboard_why("text was touched", message);
 		__atomic_store_n(&wanted, CDP_KEYBOARD, __ATOMIC_SEQ_CST);
-	} else if (ask_deadline && strstr(message, "\"value\":\"gx-text\"")) {
+	} else if (ask_deadline && strstr(message, "\"value\":\"gx-text:")) {
 		/* Only while the question is open: an answer that comes after
 		 * we stopped waiting has been acted on already. */
 		ask_deadline = 0;
+		keyboard_why("A on text", message);
 		__atomic_store_n(&wanted, CDP_KEYBOARD, __ATOMIC_SEQ_CST);
+	} else if (ask_deadline && strstr(message, "\"value\":\"gx-click:")) {
+		int x, y;
+
+		ask_deadline = 0;
+		if (sscanf(strstr(message, "\"value\":\"gx-click:") + 18, "%d,%d", &x, &y) == 2) {
+			wanted_x = x;
+			wanted_y = y;
+			__atomic_store_n(&wanted, CDP_CLICK, __ATOMIC_SEQ_CST);
+		} else {
+			__atomic_store_n(&wanted, CDP_ENTER, __ATOMIC_SEQ_CST);
+		}
 	} else if (ask_deadline && strstr(message, "\"value\":\"gx-other\"")) {
 		ask_deadline = 0;
 		__atomic_store_n(&wanted, CDP_ENTER, __ATOMIC_SEQ_CST);
@@ -662,6 +707,7 @@ static void cdp_thread(void *arg)
 			 * the others are told the same and know they are not it. */
 			static const char seen[] = "document.visibilityState=='visible'";
 			char params[512];
+			int frames;
 
 			/* Pages are handed to us as they appear, once the browser
 			 * has heard that we want them. */
@@ -682,18 +728,41 @@ static void cdp_thread(void *arg)
 				snprintf(params, sizeof(params), "{\"expression\":\"if(%s)location.reload()\"}", seen);
 				page_command("Runtime.evaluate", params);
 				break;
+			case CDP_HOME:
+				snprintf(params, sizeof(params),
+					 "{\"expression\":\"if(%s)location.assign(location.origin+'/')\"}", seen);
+				page_command("Runtime.evaluate", params);
+				break;
 			case CDP_NAVIGATE:
 				snprintf(params, sizeof(params), "{\"expression\":\"if(%s)window.focus()\"}", seen);
 				page_command("Runtime.evaluate", params);
 				page_command("Page.bringToFront", "{}");
 				break;
 			}
+			if ((frames = __atomic_exchange_n(&pointer_action, 0, __ATOMIC_SEQ_CST))) {
+				/* Pictures while the mouse's pointer moves (wl.c), which
+				 * gx draws over each: a pixel in a corner whose opacity
+				 * changes all the time, in what is in full screen if
+				 * anything is. A faint grey one: an almost transparent
+				 * one may not be drawn at all (run 151 lagged with it). */
+				char expression[1024];
+
+				snprintf(expression, sizeof(expression),
+					 "{\"expression\":\"if(%s){var e=window.__gxF;if(%d){if(!e){e=window.__gxF=document.createElement('div');"
+					 "e.style.cssText='position:fixed;right:0;bottom:0;width:1px;height:1px;background:#000;"
+					 "pointer-events:none;z-index:2147483647';e.animate([{opacity:.2},{opacity:.21}],"
+					 "{duration:500,iterations:Infinity})}(document.fullscreenElement||document.body||"
+					 "document.documentElement).appendChild(e)}else if(e){e.remove();window.__gxF=null}}\"}",
+					 seen, frames == 1);
+				page_command("Runtime.evaluate", expression);
+			}
 			if (__atomic_exchange_n(&ask, 0, __ATOMIC_SEQ_CST)) {
 				/* A page that does not have the keys says nothing we
 				 * act on: they are the window's then (its address),
 				 * and no answer in half a second is Enter. */
 				snprintf(params, sizeof(params), "{\"expression\":\"(%s&&document.hasFocus())?"
-					 "(window.__gxText&&__gxText()?'gx-text':'gx-other'):'gx-away'\","
+					 "(window.__gxText&&__gxText()?'gx-text:'+__gxWhat():"
+					 "(window.__gxPlace&&__gxPlace()?'gx-click:'+__gxPlace():'gx-other')):'gx-away'\","
 					 "\"returnByValue\":true}", seen);
 				page_command("Runtime.evaluate", params);
 				ask_deadline = host_now_ns() + 500000000ULL;
@@ -704,7 +773,7 @@ static void cdp_thread(void *arg)
 			    host_now_ns() > __atomic_load_n(&tap_check, __ATOMIC_SEQ_CST)) {
 				__atomic_store_n(&tap_check, 0, __ATOMIC_SEQ_CST);
 				snprintf(params, sizeof(params), "{\"expression\":\"(function(){var t=window.__gxTap;"
-					 "window.__gxTap=0;return %s&&t&&Date.now()-t<3000?'gx-tap-text':'gx-tap-none'})()\","
+					 "window.__gxTap=0;return %s&&t&&Date.now()-t<3000?'gx-tap-text:'+__gxWhat():'gx-tap-none'})()\","
 					 "\"returnByValue\":true}", seen);
 				page_command("Runtime.evaluate", params);
 			}
@@ -751,9 +820,21 @@ int cdp_page(int what)
 	return 1;
 }
 
-int cdp_wanted(void)
+int cdp_pointer(int frames)
 {
-	return __atomic_exchange_n(&wanted, CDP_NONE, __ATOMIC_SEQ_CST);
+	if (!window || !page_count)
+		return 0;
+	__atomic_store_n(&pointer_action, frames ? 1 : 2, __ATOMIC_SEQ_CST);
+	return 1;
+}
+
+int cdp_wanted(int *x, int *y)
+{
+	int what = __atomic_exchange_n(&wanted, CDP_NONE, __ATOMIC_SEQ_CST);
+
+	*x = wanted_x;
+	*y = wanted_y;
+	return what;
 }
 
 int cdp_start(int with_window)

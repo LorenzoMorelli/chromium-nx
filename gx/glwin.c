@@ -42,6 +42,7 @@
 #define GL_ONE_MINUS_SRC_ALPHA 0x0303
 #define GL_BLEND 0x0BE2
 #define GL_TEXTURE_2D 0x0DE1
+#define GL_UNSIGNED_BYTE 0x1401
 #define GL_FLOAT 0x1406
 #define GL_RGB 0x1907
 #define GL_RGBA 0x1908
@@ -83,6 +84,7 @@ struct window {
 };
 
 static struct window windows[MAX_WINDOWS];
+static unsigned pointer_texture;     /* the mouse's pointer, drawn over everything */
 static struct window *current;       /* the one the guest has current to draw in */
 static const struct glwin_host *host;
 static void *screen, *context;
@@ -105,6 +107,7 @@ static void (*DeleteTextures)(int32_t, const unsigned *);
 static void (*BindTexture)(unsigned, unsigned);
 static void (*TexParameteri)(unsigned, unsigned, int32_t);
 static void (*CopyTexImage2D)(unsigned, int32_t, unsigned, int32_t, int32_t, int32_t, int32_t, int32_t);
+static void (*TexImage2D)(unsigned, int32_t, int32_t, int32_t, int32_t, int32_t, unsigned, unsigned, const void *);
 static void (*Enable)(unsigned);
 static void (*Disable)(unsigned);
 static void (*BlendFunc)(unsigned, unsigned);
@@ -137,7 +140,8 @@ static int find_functions(void)
 		{ "glViewport", &Viewport }, { "glClearColor", &ClearColor }, { "glClear", &Clear },
 		{ "glGenTextures", &GenTextures }, { "glDeleteTextures", &DeleteTextures },
 		{ "glBindTexture", &BindTexture }, { "glTexParameteri", &TexParameteri },
-		{ "glCopyTexImage2D", &CopyTexImage2D }, { "glEnable", &Enable }, { "glDisable", &Disable },
+		{ "glCopyTexImage2D", &CopyTexImage2D }, { "glTexImage2D", &TexImage2D },
+		{ "glEnable", &Enable }, { "glDisable", &Disable },
 		{ "glBlendFunc", &BlendFunc }, { "glCreateProgram", &CreateProgram },
 		{ "glCreateShader", &CreateShader }, { "glShaderSource", &ShaderSource },
 		{ "glCompileShader", &CompileShader }, { "glAttachShader", &AttachShader },
@@ -230,6 +234,17 @@ static int prepare(void *dpy, void *config)
 	EnableVertexAttribArray(0);
 	Viewport(0, 0, WL_SCREEN_WIDTH, WL_SCREEN_HEIGHT);
 	BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	{
+		static uint8_t picture[WL_POINTER_SIZE * WL_POINTER_SIZE * 4];
+
+		wl_pointer_picture(picture);
+		GenTextures(1, &pointer_texture);
+		BindTexture(GL_TEXTURE_2D, pointer_texture);
+		TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, WL_POINTER_SIZE, WL_POINTER_SIZE, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+			   picture);
+	}
 	return 0;
 }
 
@@ -262,21 +277,28 @@ static void keep(struct window *w)
 	w->drawn = 1;
 }
 
-/* Draws one window where it goes; (x, y) is its top left corner. */
-static void draw(const struct window *w, int32_t x, int32_t y, int blend)
+/* Draws a picture in a rectangle of the screen; (x, y) is its top left
+ * corner. */
+static void draw_picture(unsigned texture, int32_t x, int32_t y, int32_t width, int32_t height, int blend)
 {
 	float left = 2.0f * x / WL_SCREEN_WIDTH - 1.0f;
-	float right = 2.0f * (x + w->width) / WL_SCREEN_WIDTH - 1.0f;
+	float right = 2.0f * (x + width) / WL_SCREEN_WIDTH - 1.0f;
 	float top = 1.0f - 2.0f * y / WL_SCREEN_HEIGHT;
-	float bottom = 1.0f - 2.0f * (y + w->height) / WL_SCREEN_HEIGHT;
+	float bottom = 1.0f - 2.0f * (y + height) / WL_SCREEN_HEIGHT;
 
-	BindTexture(GL_TEXTURE_2D, w->texture);
-	if (blend && !opaque)
+	BindTexture(GL_TEXTURE_2D, texture);
+	if (blend)
 		Enable(GL_BLEND);
 	else
 		Disable(GL_BLEND);
 	Uniform4f(where, left, bottom, right, top);
 	DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+/* Draws one window where it goes. */
+static void draw(const struct window *w, int32_t x, int32_t y, int blend)
+{
+	draw_picture(w->texture, x, y, w->width, w->height, blend && !opaque);
 }
 
 /* The screen, from all the windows there are; keeping first what was just
@@ -306,6 +328,10 @@ static void present(void *dpy, struct window *presented, unsigned gone)
 				if (windows[i].used && windows[i].drawn && windows[i].guest &&
 				    wl_surface_place(windows[i].id, &x, &y) == 2 + order)
 					draw(&windows[i], x, y, 1);
+		/* And the mouse's pointer, if it is in use, over all of it. */
+		if (wl_pointer_at(&x, &y))
+			draw_picture(pointer_texture, x - WL_POINTER_SIZE / 2, y - WL_POINTER_SIZE / 2,
+				     WL_POINTER_SIZE, WL_POINTER_SIZE, 1);
 		if (host->presented)
 			host->presented(dpy, screen);
 		SwapBuffers(dpy, screen);

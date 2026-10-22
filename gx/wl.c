@@ -86,7 +86,8 @@ static struct object objects[MAX_OBJECTS];
 static struct pool pools[MAX_POOLS];
 static int client = -1;
 static uint32_t serial = 1;
-static uint32_t main_surface, output_id, touch_id, pointer_id, pointer_inside;
+static uint32_t main_surface, output_id, touch_id, pointer_id;
+static uint32_t pointer_on;   /* the surface the pointer is in, 0 if none */
 static uint32_t keyboard_id, keyboard_inside;
 static int has_keymap;
 /* The client's clipboard: the wl_data_source it last set as the selection,
@@ -135,6 +136,7 @@ static struct positioner positioners[MAX_POSITIONERS];
 static struct popup popups[MAX_POPUPS];   /* the later ones are on top */
 static uint32_t main_buffer;              /* the window's picture: kept until the next */
 static uint8_t *canvas;                   /* the screen when there are popups */
+static int pointer_shown, pointer_x = WL_SCREEN_WIDTH / 2, pointer_y = WL_SCREEN_HEIGHT / 2;   /* see show_pointer() */
 static uint32_t touch_surface;            /* what the finger went down on */
 static int32_t touch_dx, touch_dy;
 
@@ -290,6 +292,7 @@ static void compose(void)
 		return;
 	for (int i = 0; i < MAX_POPUPS; i++)
 		covered |= popups[i].id && popups[i].pixels;
+	covered |= pointer_shown;
 	if (covered && !canvas)
 		canvas = malloc(WL_SCREEN_WIDTH * WL_SCREEN_HEIGHT * 4);
 	if (!covered || !canvas || buffer->width != WL_SCREEN_WIDTH || buffer->height != WL_SCREEN_HEIGHT) {
@@ -325,6 +328,25 @@ static void compose(void)
 						dst[c] = src[c] + dst[c] * keep / 255;
 				}
 			}
+		}
+		if (pointer_shown) {
+			static uint8_t picture[WL_POINTER_SIZE * WL_POINTER_SIZE * 4];
+			static int made;
+
+			if (!made++)
+				wl_pointer_picture(picture);
+			for (int y = 0; y < WL_POINTER_SIZE; y++)
+				for (int x = 0; x < WL_POINTER_SIZE; x++) {
+					int sx = pointer_x - WL_POINTER_SIZE / 2 + x, sy = pointer_y - WL_POINTER_SIZE / 2 + y;
+					const uint8_t *src = picture + (y * WL_POINTER_SIZE + x) * 4;
+					uint8_t *dst;
+
+					if (sx < 0 || sx >= WL_SCREEN_WIDTH || sy < 0 || sy >= WL_SCREEN_HEIGHT || !src[3])
+						continue;
+					dst = canvas + ((size_t)sy * WL_SCREEN_WIDTH + sx) * 4;
+					for (int c = 0; c < 3; c++)
+						dst[c] = src[c] + dst[c] * (255 - src[3]) / 255;
+				}
 		}
 		host_present(canvas, WL_SCREEN_WIDTH, WL_SCREEN_HEIGHT, WL_SCREEN_WIDTH * 4);
 	}
@@ -768,6 +790,8 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 		break;
 	case T_SURFACE:
 		if (opcode == 0) {            /* destroy */
+			if (id == pointer_on)
+				pointer_on = 0;
 			if (id == main_surface)
 				main_gone(id);
 			if (popup_of(id))
@@ -792,7 +816,7 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 		if (opcode == 0) {
 			create(w[0], T_POINTER, o->version);
 			pointer_id = w[0];
-			pointer_inside = 0;
+			pointer_on = 0;
 		} else if (opcode == 1) {
 			/* The key map is a file of the guest's (a standard one,
 			 * put there when its root was made); without it, a key
@@ -939,6 +963,14 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 			if (o->surface < MAX_OBJECTS && objects[o->surface].toplevel == id)
 				objects[o->surface].toplevel = 0;
 			delete_id(id);
+		} else if (opcode == 3 && words >= 2 && w[0] && w[0] <= (words - 1) * 4) {
+			/* set_app_id: which window this is, the browser's or an
+			 * app's (--app); the Netflix entry once showed the browser
+			 * (run 150). The first few. */
+			static int told;
+
+			if (told++ < 10)
+				host_log("gx: wayland: a window says it is %.*s\n", (int)w[0] - 1, (const char *)&w[1]);
 		} else if (opcode >= 9 && opcode <= 12 && o->surface < MAX_OBJECTS &&
 			   objects[o->surface].configured) {
 			/* set and unset maximized, set and unset full-screen: it
@@ -1125,6 +1157,125 @@ void wl_address_bar(int left, int top, int right, int bottom)
 static uint64_t address_touched;
 static int edit_is_address;
 
+/* Whether (x, y) of a surface is on the window's address. Not in full
+ * screen: the window has no address bar then, and that is the page, whose
+ * text the keyboard got (all of it selected, the site's name first). */
+static int on_address(uint32_t surface, int x, int y)
+{
+	return surface == main_surface && !objects[main_surface].full_screen && address_right > address_left &&
+	       y >= address_top && y < address_bottom && x >= address_left && x < address_right;
+}
+
+/* Puts the pointer at (x, y) of a surface: it leaves the one it was in and
+ * enters this one, or moves within it. */
+static void pointer_to(uint32_t surface, int x, int y, uint32_t ms)
+{
+	if (pointer_on != surface) {
+		if (pointer_on)
+			event(pointer_id, 1, "uu", serial++, pointer_on);   /* leave */
+		event(pointer_id, 0, "uuff", serial++, surface, x, y);   /* enter */
+		pointer_on = surface;
+	} else {
+		event(pointer_id, 2, "uff", ms, x, y);                  /* motion */
+	}
+	if (objects[pointer_id].version >= 5)
+		event(pointer_id, 5, "");                               /* frame */
+}
+
+/* A button of the mouse pressed and let go, where the pointer is. */
+static void pointer_button(uint32_t button, uint32_t ms)
+{
+	for (int state = 1; state >= 0; state--) {
+		event(pointer_id, 3, "uuuu", serial++, ms, button, state);
+		if (objects[pointer_id].version >= 5)
+			event(pointer_id, 5, "");
+	}
+}
+
+/* The surface at (x, y) of the screen: the topmost popup there, or the
+ * window; and where its top left corner is. */
+static uint32_t surface_at(int x, int y, int32_t *dx, int32_t *dy)
+{
+	uint32_t surface = main_surface;
+
+	*dx = *dy = 0;
+	for (int i = 0; i < MAX_POPUPS; i++) {
+		const struct popup *p = &popups[i];
+
+		if (p->id && p->width > 0 && x >= p->x && x < p->x + p->width && y >= p->y && y < p->y + p->height) {
+			surface = p->surface;
+			*dx = p->x;
+			*dy = p->y;
+		}
+	}
+	return surface;
+}
+
+/* The pointer is drawn while the mouse is used (the left stick, ZL, ZR), and
+ * hidden by what moves the focus instead (the d-pad, A, B) and by a finger.
+ * It is drawn over the screen when the screen is drawn: by compose() here,
+ * by glwin.c with the GPU, which draws when the browser shows a picture. So
+ * while it moves, and for a second after, the page is asked to show
+ * pictures (cdp.c); a still page, or the browser's own bar, would leave it
+ * where it was. */
+#define POINTER_FRAMES_NS 1000000000ULL
+
+static int pointer_frames;
+static uint64_t pointer_moved;
+
+static void pointer_changed(void)
+{
+	pointer_moved = host_now_ns();
+	if (!pointer_frames && cdp_pointer(1))
+		pointer_frames = 1;
+	compose();
+}
+
+static void show_pointer(int shown)
+{
+	if (shown == pointer_shown)
+		return;
+	pointer_shown = shown;
+	pointer_changed();
+}
+
+static void pointer_tick(uint64_t now)
+{
+	/* now is when the loop woke: a move in this turn of it is later. */
+	if (pointer_frames && now > pointer_moved && now - pointer_moved > POINTER_FRAMES_NS && cdp_pointer(0))
+		pointer_frames = 0;
+}
+
+int wl_pointer_at(int *x, int *y)
+{
+	*x = pointer_x;
+	*y = pointer_y;
+	return pointer_shown && main_surface;
+}
+
+void wl_pointer_picture(uint8_t *rgba)
+{
+	const int half = WL_POINTER_SIZE / 2;
+
+	/* White inside, a black ring, and a pixel's width of each edge
+	 * blended. */
+	for (int y = 0; y < WL_POINTER_SIZE; y++)
+		for (int x = 0; x < WL_POINTER_SIZE; x++) {
+			int d2 = (2 * x + 1 - 2 * half) * (2 * x + 1 - 2 * half) +
+				 (2 * y + 1 - 2 * half) * (2 * y + 1 - 2 * half);
+			int r = 0;   /* twice the distance from the middle, at most */
+			uint8_t *p = rgba + (y * WL_POINTER_SIZE + x) * 4;
+			unsigned white, alpha;
+
+			while ((r + 1) * (r + 1) <= d2)
+				r++;
+			alpha = r < 2 * half - 2 ? 255 : r < 2 * half ? 255 * (2 * half - r) / 2 : 0;
+			white = r < 2 * half - 6 ? 255 : r < 2 * half - 4 ? 255 * (2 * half - 4 - r) / 2 : 0;
+			p[0] = p[1] = p[2] = white * alpha / 255;
+			p[3] = alpha;
+		}
+}
+
 static void long_press_check(uint64_t now)
 {
 	uint32_t ms = (uint32_t)(now / 1000000);
@@ -1139,19 +1290,8 @@ static void long_press_check(uint64_t now)
 	if (touch_id) {
 		event(touch_id, 4, "");   /* wl_touch.cancel */
 	}
-	if (!pointer_inside) {
-		pointer_inside = 1;
-		event(pointer_id, 0, "uuff", serial++, main_surface, long_press.x, long_press.y);
-	} else {
-		event(pointer_id, 2, "uff", ms, long_press.x, long_press.y);   /* motion */
-	}
-	if (objects[pointer_id].version >= 5)
-		event(pointer_id, 5, "");   /* frame */
-	for (int state = 1; state >= 0; state--) {
-		event(pointer_id, 3, "uuuu", serial++, ms, 0x111, state);   /* BTN_RIGHT */
-		if (objects[pointer_id].version >= 5)
-			event(pointer_id, 5, "");
-	}
+	pointer_to(main_surface, long_press.x, long_press.y, ms);
+	pointer_button(0x111, ms);   /* BTN_RIGHT */
 }
 
 /*
@@ -1169,11 +1309,38 @@ static void long_press_check(uint64_t now)
 
 static int buttons_held;
 
-static int on_buttons(const struct cdp_input *in)
+static int on_buttons(uint32_t surface, const struct cdp_input *in);
+
+/* The mouse: moved (CDP_POINTER), its left button (CDP_CLICK) or its right
+ * one (CDP_RIGHT_CLICK), at (x, y) of the screen. */
+static void pointer_input(const struct cdp_input *in, uint32_t ms)
+{
+	int32_t dx, dy;
+	uint32_t surface;
+
+	if (!pointer_id)
+		return;
+	surface = surface_at(in->x, in->y, &dx, &dy);
+	if (in->type != CDP_POINTER && on_buttons(surface, in))
+		return;
+	pointer_to(surface, in->x - dx, in->y - dy, ms);
+	if (in->type == CDP_RIGHT_CLICK)
+		pointer_button(0x111, ms);   /* BTN_RIGHT */
+	if (in->type != CDP_CLICK)
+		return;
+	pointer_button(0x110, ms);           /* BTN_LEFT */
+	/* Text clicked gets the keyboard, as text touched. */
+	if (on_address(surface, in->x, in->y))
+		address_touched = host_now_ns();
+	else
+		cdp_touched();
+}
+
+static int on_buttons(uint32_t surface, const struct cdp_input *in)
 {
 	int windows = 0;
 
-	if (touch_surface != main_surface || objects[main_surface].full_screen ||
+	if (surface != main_surface || objects[main_surface].full_screen ||
 	    in->x < BUTTONS_LEFT || in->y >= BUTTONS_BOTTOM)
 		return 0;
 	for (int i = 0; i < MAX_OBJECTS; i++)
@@ -1191,22 +1358,22 @@ static void input(const struct cdp_input *in, uint32_t ms)
 			buttons_held = 0;
 		return;
 	}
+	if (in->type == CDP_POINTER || in->type == CDP_CLICK || in->type == CDP_RIGHT_CLICK) {
+		pointer_x = in->x;
+		pointer_y = in->y;
+		if (pointer_shown)
+			pointer_changed();
+		else
+			show_pointer(1);
+	}
+	else if (in->type == CDP_TOUCH_DOWN || in->type == CDP_ACTIVATE || in->type == CDP_BACK ||
+		 (in->type == CDP_KEY && (in->x == 103 || in->x == 108 || in->x == 105 || in->x == 106)))
+		show_pointer(0);
 	switch (in->type) {
 	case CDP_TOUCH_DOWN:
 		/* On the popup that is there, the topmost one, or on the window. */
-		touch_surface = main_surface;
-		touch_dx = touch_dy = 0;
-		for (int i = 0; i < MAX_POPUPS; i++) {
-			const struct popup *p = &popups[i];
-
-			if (p->id && p->width > 0 && in->x >= p->x && in->x < p->x + p->width &&
-			    in->y >= p->y && in->y < p->y + p->height) {
-				touch_surface = p->surface;
-				touch_dx = p->x;
-				touch_dy = p->y;
-			}
-		}
-		if (on_buttons(in)) {
+		touch_surface = surface_at(in->x, in->y, &touch_dx, &touch_dy);
+		if (on_buttons(touch_surface, in)) {
 			buttons_held = 1;
 			break;
 		}
@@ -1247,8 +1414,7 @@ static void input(const struct cdp_input *in, uint32_t ms)
 		 * made the address what keys go to. The page says when its own
 		 * text is touched, when asked (cdp.c); the window's has no one
 		 * to say it, but is always in the same place. */
-		if (touch_surface == main_surface && in->y >= address_top && in->y < address_bottom &&
-		    in->x >= address_left && in->x < address_right)
+		if (on_address(touch_surface, in->x, in->y))
 			address_touched = host_now_ns();
 		else
 			cdp_touched();
@@ -1257,13 +1423,15 @@ static void input(const struct cdp_input *in, uint32_t ms)
 	case CDP_RELOAD:
 		cdp_page(in->type);
 		break;
+	case CDP_POINTER:
+	case CDP_CLICK:
+	case CDP_RIGHT_CLICK:
+		pointer_input(in, ms);
+		break;
 	case CDP_SCROLL:
 		if (pointer_id) {
-			if (!pointer_inside) {
-				pointer_inside = 1;
-				event(pointer_id, 0, "uuff", serial++, main_surface,
-				      WL_SCREEN_WIDTH / 2, WL_SCREEN_HEIGHT / 2);
-			}
+			if (!pointer_on)
+				pointer_to(main_surface, WL_SCREEN_WIDTH / 2, WL_SCREEN_HEIGHT / 2, ms);
 			event(pointer_id, 4, "uuf", ms, 0, in->y);   /* axis: vertical */
 			if (objects[pointer_id].version >= 5)
 				event(pointer_id, 5, "");                /* frame */
@@ -1284,8 +1452,12 @@ static void input(const struct cdp_input *in, uint32_t ms)
 		break;
 	case CDP_KEYBOARD:
 		/* The user asks for the keyboard: to go somewhere, so on the
-		 * address, reached the way a finger reaches it. */
-		if (touch_id) {
+		 * address, reached the way a finger reaches it. A window
+		 * without one (an app: Netflix) goes to its site's front page;
+		 * in full screen there is none to reach. */
+		if (address_right <= address_left) {
+			cdp_page(CDP_HOME);
+		} else if (touch_id && !objects[main_surface].full_screen) {
 			event(touch_id, 0, "uuuiff", serial++, ms, main_surface, 0,
 			      (address_left + address_right) / 2, (address_top + address_bottom) / 2);
 			event(touch_id, 3, "");
@@ -1517,19 +1689,31 @@ static void wl_thread(void *arg)
 		while (host_input(&in))
 			input(&in, (uint32_t)(now / 1000000));
 		if (address_touched && now - address_touched > ADDRESS_FOCUS_NS) {
+			static int told;
+
 			address_touched = 0;
 			edit_is_address = 1;
+			/* With cdp.c's: why the keyboard comes up, the first times. */
+			if (told++ < 20)
+				host_log("gx: the keyboard comes up: the address bar was touched or Y pressed\n");
 			edit_start();
 		}
-		switch (cdp_wanted()) {
+		switch (cdp_wanted(&in.x, &in.y)) {
 		case CDP_KEYBOARD:
 			edit_start();
+			break;
+		case CDP_CLICK:
+			/* A on something to click: clicked, the pointer left
+			 * hidden. */
+			in.type = CDP_CLICK;
+			pointer_input(&in, (uint32_t)(now / 1000000));
 			break;
 		case CDP_ENTER:
 			press_key(28, 0, (uint32_t)(now / 1000000));
 			break;
 		}
 		edit_step(now);
+		pointer_tick(now);
 		long_press_check(now);
 		frame_tick(now);
 		if (__atomic_load_n(&close_wanted, __ATOMIC_SEQ_CST) && !closing_since) {

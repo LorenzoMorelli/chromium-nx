@@ -30,8 +30,16 @@ int wl_surface_place(uint32_t surface, int *x, int *y);
 void wl_surface_size(uint32_t surface, int width, int height);
 
 /* Where the window has the address of the page, for the keyboard to come up
- * when it is touched or asked for: chromium-shell's if this is not called. */
+ * when it is touched or asked for: chromium-shell's if this is not called.
+ * An empty box is a window without one (a browser started with --app). */
 void wl_address_bar(int left, int top, int right, int bottom);
+
+/* The mouse's pointer (the left stick), which no one else draws: where it is
+ * on the screen if it is to be drawn there (1), and its picture, a disc of
+ * WL_POINTER_SIZE pixels a side, its colours multiplied by its opacity. */
+#define WL_POINTER_SIZE 14
+int wl_pointer_at(int *x, int *y);
+void wl_pointer_picture(uint8_t *rgba);
 
 /* What the host provides, called from the one thread of wl.c, together with
  * host_input() of cdp.h for what the user does. */
