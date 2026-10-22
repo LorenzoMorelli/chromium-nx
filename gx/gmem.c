@@ -2158,19 +2158,21 @@ static int is_dead(const struct shared *s)
 
 /* Fills the copy from the file, without making the kernel read holes: a file
  * of memory that was only sized, as shared memory is before it is mapped, is
- * all zeroes but for the page its last byte made (see ftruncate in gsys.c). */
+ * all zeroes but for the page its last byte made (see ftruncate in gsys.c).
+ * That page alone is read: with RWF_NOWAIT, which the memory filesystem
+ * refuses (EOPNOTSUPP), every such file was read whole, 2 MB of zeroes
+ * through the kernel with the memory lock in hand, 11 times a second on
+ * Netflix (run 155). */
 static void load_shared(const struct shared *s, int fd, const struct lkl_stat *st)
 {
 	if (gmem_in_memory_fs(fd)) {
 		uint64_t last = GX_PAGE_DOWN(st->st_size - 1);
-		struct { void *base; uint64_t len; } iov = { (void *)(s->addr + last), st->st_size - last };
-		long params[6] = { fd, (long)&iov, 1, last, 0, LKL_RWF_NOWAIT };
 
 		if (!st->st_blocks)
 			return;
-		/* That page alone, if it is in memory: nothing else is. */
 		if ((uint64_t)st->st_blocks * 512 <= GX_PAGE && (uint64_t)st->st_size > GX_PAGE &&
-		    lkl_syscall(__lkl__NR_preadv2, params) == (long)iov.len)
+		    lkl_sys_pread64(fd, (void *)(s->addr + last), st->st_size - last, last) ==
+			    (long)(st->st_size - last))
 			return;
 	}
 	read_file(fd, 0, (uint8_t *)s->addr, st->st_size);

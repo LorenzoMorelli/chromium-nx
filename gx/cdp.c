@@ -37,6 +37,18 @@ static int pointer_action;            /* 1: pictures for the mouse's pointer, 2:
 static char pages[MAX_PAGES][128];
 static int page_count;
 static uint64_t ask_deadline;
+#define ASK_WAIT_NS 500000000ULL   /* what the page has to answer A in */
+
+/* How long the page took to answer A, with the diagnostics, the first
+ * times: the page's thread answers, and a busy one makes A slow. */
+static void ask_answered(const char *what)
+{
+	static int told;
+
+	if (gx_diag && told++ < 30)
+		host_log("gx: A: the page answered in %lu ms (%s)\n",
+			 (unsigned long)((host_now_ns() + ASK_WAIT_NS - ask_deadline) / 1000000), what);
+}
 static uint64_t tap_check;   /* when to ask whether a touch was on text */
 
 /*
@@ -403,12 +415,14 @@ static void handle_window_message(const char *message)
 	} else if (ask_deadline && strstr(message, "\"value\":\"gx-text:")) {
 		/* Only while the question is open: an answer that comes after
 		 * we stopped waiting has been acted on already. */
+		ask_answered("text: the keyboard");
 		ask_deadline = 0;
 		keyboard_why("A on text", message);
 		__atomic_store_n(&wanted, CDP_KEYBOARD, __ATOMIC_SEQ_CST);
 	} else if (ask_deadline && strstr(message, "\"value\":\"gx-click:")) {
 		int x, y;
 
+		ask_answered("a click");
 		ask_deadline = 0;
 		if (sscanf(strstr(message, "\"value\":\"gx-click:") + 18, "%d,%d", &x, &y) == 2) {
 			wanted_x = x;
@@ -418,6 +432,7 @@ static void handle_window_message(const char *message)
 			__atomic_store_n(&wanted, CDP_ENTER, __ATOMIC_SEQ_CST);
 		}
 	} else if (ask_deadline && strstr(message, "\"value\":\"gx-other\"")) {
+		ask_answered("Enter");
 		ask_deadline = 0;
 		__atomic_store_n(&wanted, CDP_ENTER, __ATOMIC_SEQ_CST);
 	}
@@ -765,7 +780,7 @@ static void cdp_thread(void *arg)
 					 "(window.__gxPlace&&__gxPlace()?'gx-click:'+__gxPlace():'gx-other')):'gx-away'\","
 					 "\"returnByValue\":true}", seen);
 				page_command("Runtime.evaluate", params);
-				ask_deadline = host_now_ns() + 500000000ULL;
+				ask_deadline = host_now_ns() + ASK_WAIT_NS;
 			}
 			/* After a touch: was it on text? The page notes it when
 			 * the click comes, a moment after the finger is lifted. */
@@ -778,6 +793,7 @@ static void cdp_thread(void *arg)
 				page_command("Runtime.evaluate", params);
 			}
 			if (ask_deadline && host_now_ns() > ask_deadline) {
+				ask_answered("no answer: Enter");
 				ask_deadline = 0;
 				__atomic_store_n(&wanted, CDP_ENTER, __ATOMIC_SEQ_CST);
 			}

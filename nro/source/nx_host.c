@@ -673,6 +673,11 @@ static int nx_thread_join(lkl_thread_t tid)
 {
 	Thread *t = (Thread *)tid;
 
+	/* A thread that could not be made (Horizon's limit: 85 threads, run
+	 * 155 at closing with the diagnostics) is still joined by the kernel
+	 * when the task it was for is taken back: there is no one to wait for. */
+	if (!t)
+		return -1;
 	if (R_FAILED(threadWaitForExit(t)))
 		return -1;
 	host_thread_forget(t->handle);   /* host_nx.c: its labels, and this table */

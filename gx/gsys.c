@@ -355,6 +355,10 @@ static long do_clone(struct gx_frame *f)
 	t->host_id = 0;
 	t->name[0] = 0;
 	t->syscalls = t->reported_syscalls = t->reported_cpu_ns = 0;
+	/* And what gmem.c counts, or the report's differences go negative
+	 * (run 156: "18446744073709546032 turns"). */
+	t->lock_wait_ns = t->turn_ns = t->turns = t->turn_worst_ns = 0;
+	t->reported_lock_wait_ns = t->reported_turn_ns = t->reported_turns = 0;
 	t->tid = next_tid++;
 	live_threads++;
 	unlock();
