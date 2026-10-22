@@ -1509,6 +1509,17 @@ int gfuse_browser_folders(const char *host_folder)
 			return -1;
 		}
 	}
+	/* The pages' cache (pictures, answers) in the kernel's memory, which
+	 * it has from the start and holds little of once the browser is
+	 * loaded: on the card it kept the card busy 30-96% of the time,
+	 * creating, renaming and deleting a file at every picture, one
+	 * message at a time, 0.5-1.6 s each at worst (runs 155-156). Gone at
+	 * every start; its size is the browser's (--disk-cache-size). The
+	 * compiled code's cache ("Code Cache") stays on the card: few files,
+	 * and the scripts of a site are not compiled again at every start. */
+	make_path(GFUSE_MOUNT "/cache/Default/Cache");
+	if (lkl_sys_mount("tmpfs", GFUSE_MOUNT "/cache/Default/Cache", "tmpfs", 0, NULL))
+		host_log("gx: fuse: the pages' cache stays on the card\n");
 	return 0;
 }
 
