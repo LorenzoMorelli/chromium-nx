@@ -149,7 +149,14 @@ before touching hardware.
 - [LKL](https://github.com/lkl/linux), [libnx](https://github.com/switchbrew/libnx)
   and devkitPro, [nx-hbloader](https://github.com/switchbrew/nx-hbloader),
   Mesa, and of course [Chromium](https://www.chromium.org/).
+- **shodowlo** ([shodowlo/chromium-nx](https://github.com/shodowlo/chromium-nx))
+  — Chromium NX itself; this repository is a fork of it.
+- [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere): Widevine needs
+  its kernel, Mesosphere, to keep x8-x17 on an invalid SVC. This repository
+  holds only the patch (`gx/nx/mesosphere-invalid-svc-regs.patch`);
+  `gx/build-mesosphere.sh` downloads Atmosphère's release and sources and
+  builds the package3 from them.
 
-The Linux kernel (LKL) is GPL-2.0. The original lkl-switch code is MIT
+The Linux kernel (LKL) and Atmosphère are GPL-2.0. The original lkl-switch code is MIT
 according to its author. Chromium and its logo are the Chromium Authors'.
 Chromium NX is not affiliated with Google or Nintendo.

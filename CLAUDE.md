@@ -1,54 +1,60 @@
-# Chromium NX: sviluppo
+# Chromium NX: development
 
-Un browser da viaggio per la Nintendo Switch: streaming DRM (Netflix), YouTube, download sulla SD (da guardare con NXMP), uscita TV. Chromium è il pacchetto Debian precompilato per arm64 ed è eseguito da **gx**: un caricatore ELF con il kernel Linux come libreria (LKL) dentro un NRO di Horizon. Il modo di lavorare (log, `patched/`, run sulla Switch, commit) è nel `CLAUDE.md` della cartella sopra.
+A travel browser for the Nintendo Switch: DRM streaming (Netflix), YouTube, downloads to the SD card (to watch with NXMP), TV output. Chromium is Debian's prebuilt arm64 package and is run by **gx**: an ELF loader with the Linux kernel as a library (LKL) inside a Horizon NRO. How we work (logs, `patched/`, runs on the Switch, commits) is in the `CLAUDE.md` of the folder above.
 
-## Requisiti (decisi dall'utente)
+## Language
 
-- **Mai modificare Chromium**: niente patch al sorgente né build proprie. Il comportamento si cambia con i flag (`programs.txt`, `FULL_FLAGS` in `gx/build-chromium.sh`) o con i meccanismi di gx: librerie in preload nel guest (`gx/guest/`, es. il decoder video), hook delle syscall (`gsys.c`), lo script iniettato e i comandi DevTools (`cdp.c`), il compositore Wayland (`wl.c`).
-- **Widevine resta abilitato e collegato**: hook di `openat` in `gsys.c`, svc lasciate intatte (`gmem_leave_unpatched`), percorso BadSVC in `gx/nx/exception.S`. Mai rimuoverli.
-- **Vietato** disassemblare o analizzare il codice di Widevine, aggirarne i controlli, emularlo o interpretarlo, e fare decodifica hardware del video DRM passando dall'interfaccia CDM.
-- **Il browser non gira in modalità debug**: niente `--remote-debugging-port`, DevTools aperti, log verbosi. `--remote-debugging-pipe` è il canale di gx e resta.
-- **Memoria: niente ripartizioni fisse** fra le parti (heap dell'host, pool del guest, memoria condivisa, LKL). Misurare prima, togliere sprechi e doppioni di gx, restituire quello che non si usa, limiti generali a Chromium solo se le misure li giustificano; niente toppe al sintomo run dopo run. Una modifica che è una ripartizione va dichiarata come tale.
-- **Log leggeri**: ogni riga va sulla SD sotto un lock e ha già causato latenza. Diagnostica limitata (prime N righe, una riga per report da 10/30 s, contatori riassunti), mai per fotogramma, pacchetto o syscall; dietro `#diag` (Switch) / `GX_DIAG=1` (PC) tutto quello che non è essenziale; togliere la diagnostica quando ha risposto.
-- Il codice segue lo stile di gx: commenti e messaggi di log in inglese semplice, frasi intere ("the browser has a window at 3.9 s").
+English is the project's language: code, comments, log messages, commit messages, documentation and these instructions. Always answer the user in the language they wrote in.
 
-## Come è fatto
+## Requirements (decided by the user)
 
-- `gx/gelf.c` carica gli ELF del guest e trova le svc nel codice; `gx/gsys.c` le syscall (la maggior parte va a LKL, alcune le fa gx: futex, mmap, priorità, sysinfo...); `gx/gmem.c` la memoria del guest (arena di 512 GB, W^X per il JIT, pool); `gx/host_nx.c` e `nro/source/nx_host.c` il lato Horizon; `gx/host_posix.c` il lato PC; `gx/wl.c` il compositore Wayland; `gx/glwin.c` EGL/GL; `gx/video.c` + `gx/guest/` il decoder H.264 dell'host; `gx/nat.c` la rete; `gx/gfuse.c` le cartelle della SD nel guest; `gx/readahead.c` la lettura anticipata dell'immagine di sistema; `gx/cdp.c` DevTools.
-- Sulla SD (`sdmc:/switch/chromium-nx/`): `chromium-nx.nro`, `chromium-full.sqfs` (sistema, squashfs zstd), `profile.ext4` (profilo da 256 MB, tenuto in memoria e scritto in differita), `programs.txt` (il menu: una voce per riga, opzioni di gx prima del programma), `downloads/`, `extensions/`, `cache/`, `tmp/` (sulla scheda, via gfuse).
-- Priorità dei thread, scelta dopo molte run: audio 0x2D, catena di disegno e thread di I/O 0x3A, pagina e worker 0x3B a fette, chi tiene il processore di LKL 0x2C. Prima di toccarle leggere `docs/lezioni.md`.
+- **Never modify Chromium**: no patches to its sources and no builds of our own. Its behaviour is changed with flags (`programs.txt`, `FULL_FLAGS` in `gx/build-chromium.sh`) or with gx's own mechanisms: libraries preloaded in the guest (`gx/guest/`, such as the video decoder), system call hooks (`gsys.c`), the injected script and the DevTools commands (`cdp.c`), the Wayland compositor (`wl.c`).
+- **Widevine stays enabled and wired in**: the `openat` hook in `gsys.c`, its svcs left untouched (`gmem_leave_unpatched`), the BadSVC path in `gx/nx/exception.S`. Never remove them.
+- **Forbidden**: disassembling or analysing Widevine's code, getting around its checks, emulating or interpreting it, and decoding DRM video in hardware through the CDM interface.
+- **The browser does not run in debug mode**: no `--remote-debugging-port`, no open DevTools, no verbose logs. `--remote-debugging-pipe` is gx's channel and stays.
+- **Memory: no fixed splits** between the parts (the host's heap, the guest's pool, shared memory, LKL). Measure first, remove gx's waste and duplicates, give back what is not used, and put general limits on Chromium only when measurements justify them; no patching the symptom run after run. A change that is a split has to be declared as one.
+- **Light logs**: every line goes to the SD card under a lock and has already caused latency. Diagnostics are bounded (the first N lines, one line per report every 10/30 s, summarised counters), never per frame, packet or system call; everything that is not essential goes behind `#diag` (Switch) / `GX_DIAG=1` (PC); diagnostics are removed once they have answered.
+- Code follows gx's style: comments and log messages in plain English, whole sentences ("the browser has a window at 3.9 s").
+- **No third-party code or binaries in the repository**: what is not ours is downloaded and patched at build time (Atmosphère, LKL, nx-hbloader, Chromium). Only our patches and scripts are tracked.
+
+## How it is built
+
+- `gx/gelf.c` loads the guest's ELFs and finds the svcs in their code; `gx/gsys.c` the system calls (most go to LKL, some gx does itself: futex, mmap, priorities, sysinfo...); `gx/gmem.c` the guest's memory (a 512 GB arena, W^X for the JIT, the pool); `gx/host_nx.c` and `nro/source/nx_host.c` the Horizon side; `gx/host_posix.c` the PC side; `gx/wl.c` the Wayland compositor; `gx/glwin.c` EGL/GL; `gx/video.c` + `gx/guest/` the host's H.264 decoder; `gx/nat.c` the network; `gx/gfuse.c` the SD card's folders in the guest; `gx/readahead.c` reading the system image ahead; `gx/cdp.c` DevTools.
+- On the SD card (`sdmc:/switch/chromium-nx/`): `chromium-nx.nro`, `chromium-full.sqfs` (the system, zstd squashfs), `profile.ext4` (a 256 MB profile, kept in memory and written behind), `programs.txt` (the menu: one entry per line, gx's options before the program), `downloads/`, `extensions/`, `cache/`, `tmp/` (on the card, through gfuse).
+- Thread priorities, chosen after many runs: audio 0x2D, the drawing chain and the I/O threads 0x3A, the page and the workers 0x3B in time slices, whoever holds LKL's processor 0x2C. Read `docs/lessons.md` before touching them.
 
 ## Build
 
-Due container Docker che condividono il volume `lklwork` (`/work`) e montano il repo su `/project`; si creano con `bash gx/docker/setup.sh`.
+Two Docker containers that share the `lklwork` volume (`/work`) and mount the repository on `/project`; they are created with `bash gx/docker/setup.sh`.
 
-- `lkl-gx` (Debian 12 arm64, qemu 10): banco del PC e immagini di Chromium.
-- `lkl-gx-nx` (devkitA64): NRO, LKL per la Switch, Atmosphère.
+- `lkl-gx` (Debian 12 arm64, qemu 10): the PC bench and Chromium's images.
+- `lkl-gx-nx` (devkitA64): the NRO, LKL for the Switch, Atmosphère.
 
 ```sh
-docker exec lkl-gx    bash -c "JOBS=4 nice -n 15 bash /project/gx/build-lkl.sh"   # LKL per il banco
+docker exec lkl-gx    bash -c "JOBS=4 nice -n 15 bash /project/gx/build-lkl.sh"   # LKL for the bench
 docker exec lkl-gx    bash /project/gx/build-pc.sh [hello threads dl timers gles net curl-http curl-https]
-docker exec lkl-gx    bash /project/gx/build-chromium.sh                          # immagini di sistema (+ sqfs)
+docker exec lkl-gx    bash /project/gx/build-chromium.sh                          # system images (+ sqfs)
 docker exec lkl-gx-nx bash -c "JOBS=4 nice -n 15 bash /project/gx/build-nx.sh"    # NRO -> gx/dist-nx
+docker exec lkl-gx-nx bash -c "JOBS=4 nice -n 15 bash /project/gx/build-mesosphere.sh [VERSION | PACKAGE3]"  # package3 -> gx/dist-nx/atmosphere
 ```
 
-- Versioni fissate: snapshot Debian `20261011T000000Z` = Chromium 154.0.8037.92, LKL `6bce814` (Linux 6.12), `devkitpro/devkita64:20260219`.
-- Patch a LKL: `lkl-threads.patch` e `lkl-disk-segments.patch` in entrambi i kernel; `lkl-cpu-priority.patch` (hook in `nx_host.c`) solo in quello della Switch, quindi quella parte si prova solo sulla console.
-- Simboli per i crash: `gx.elf` nel container NX (`/work/gx-nx/`), `addr2line`/`nm` in `/opt/devkitpro/devkitA64/bin`; gli offset dei report sono relativi all'immagine.
-- Dopo la build gli output vanno copiati in `patched/` (vedi il `CLAUDE.md` della cartella sopra).
+- Pinned versions: Debian snapshot `20261011T000000Z` = Chromium 154.0.8037.92, LKL `6bce814` (Linux 6.12), `devkitpro/devkita64:20260219`.
+- Patches to LKL: `lkl-threads.patch` and `lkl-disk-segments.patch` in both kernels; `lkl-cpu-priority.patch` (hook in `nx_host.c`) only in the Switch's, so that part can only be tested on the console.
+- Symbols for crashes: `gx.elf` in the NX container (`/work/gx-nx/`), `addr2line`/`nm` in `/opt/devkitpro/devkitA64/bin`; the offsets in reports are relative to the image.
+- After a build the outputs are copied into `patched/` (see the `CLAUDE.md` of the folder above).
 
-## Banco del PC
+## The PC bench
 
-Chromium sotto qemu-user con gx e LKL veri: `build-chromium.sh full URL [flag]`, con `GX_TIMEOUT=60`, `GX_INPUT=<script>` (l'utente simulato, una riga per azione: `<ms> tap x y`, `down`/`up` per la pressione lunga, `nav <url>`, `text`, `quit`...; sintassi in `host_input()` di `host_posix.c`), `GX_DIAG=1`, `GX_SD=` (cartella SD), `GX_PRELOAD=`, `GX_NO_READAHEAD=1`. I test di media vogliono `--autoplay-policy=no-user-gesture-required` o un tap (altrimenti "audio aperto, silenzio, chiuso" è l'autoplay bloccato). Il banco non vede le svc di Widevine (le esegue qemu: per osservarle `qemu -strace` con un wrapper nel PATH) e non dice nulla su scheduling, W^X, svc non valide, velocità della SD. È CPU-bound: i tempi assoluti non valgono per la Switch.
+Chromium under qemu-user with the real gx and LKL: `build-chromium.sh full URL [flags]`, with `GX_TIMEOUT=60`, `GX_INPUT=<script>` (the simulated user, one line per action: `<ms> tap x y`, `down`/`up` for a long press, `nav <url>`, `text`, `quit`...; the syntax is in `host_input()` in `host_posix.c`), `GX_DIAG=1`, `GX_SD=` (SD folder), `GX_PRELOAD=`, `GX_NO_READAHEAD=1`. Media tests need `--autoplay-policy=no-user-gesture-required` or a tap (otherwise "audio opened, silence, closed" is autoplay being blocked). The bench does not see Widevine's svcs (qemu runs them: to watch them, `qemu -strace` through a wrapper in the PATH) and says nothing about scheduling, W^X, invalid svcs or the SD card's speed. It is CPU-bound: its absolute times do not hold for the Switch.
 
-## Switch e Atmosphère
+## Switch and Atmosphère
 
-- OLED con modchip, firmware 23.0.1, **Atmosphère 1.12.1**, avvio da Sphaira (spazio a 39 bit, 4 core).
-- Widevine richiede la **patch a Mesosphere** `gx/nx/mesosphere-invalid-svc-regs.patch`: Horizon azzera x8-x17 su una svc non valida. Senza la patch Widevine cade alla prima svc: `fault, exception 0x101` su `Chrome_InProcUt`, offset `0x4b65d4`, `far` = `x17` = il fd appena aperto (run 149). Ogni aggiornamento di Atmosphère la cancella.
-- Rifarla: leggere la versione dall'header del package3 ufficiale (0x34 firmware, 0x38 release, byte 3.2.1; 0x3c git), nel clone di build `/work/atmosphere` (container `lkl-gx-nx`) fare checkout del tag, `git apply` della patch, `nice -n 15 make -j4 -C mesosphere` (da pulito se cambia versione: oggetti vecchi danno errori di link), poi `gx/nx/splice-mesosphere.py UFFICIALE mesosphere.bin USCITA` (sostituisce solo 0x56000-0x100000 e le due dimensioni). Binario attuale `gx/nx/mesosphere-1.12.1-gx.bin`.
+- OLED with a modchip, firmware 23.0.1, **Atmosphère 1.12.1**, started from Sphaira (39-bit address space, 4 cores).
+- Widevine needs the **Mesosphere patch** `gx/nx/mesosphere-invalid-svc-regs.patch`: Horizon zeroes x8-x17 on an invalid svc. Without the patch Widevine falls at its first svc: `fault, exception 0x101` on `Chrome_InProcUt`, offset `0x4b65d4`, `far` = `x17` = the fd just opened (run 149). Every Atmosphère update removes it.
+- Redoing it: `gx/build-mesosphere.sh` with the Atmosphère the console runs, as a version (`1.12.1`, the default; the system settings show it as "AMS 1.12.1") or as the official package3 copied from the SD card (its version is read from the header: 0x38 release, bytes 3.2.1; 0x34 the firmware it supports up to). It downloads the official release and the sources of the same tag into `/work`, applies the patch, builds Mesosphere and with `gx/nx/splice-mesosphere.py` replaces only 0x56000-0x100000 of the official package3; the output is `gx/dist-nx/atmosphere/package3` (for 1.12.1, byte for byte the one tested on 21 October). The patch applies as it is to 1.11.0-1.12.1. **Never Atmosphère's binaries or sources in the repository**: only the patch and the scripts.
 
-## Piano e prossimi passi
+## Plan and next steps
 
-- **Piano**: [`docs/piano.md`](docs/piano.md), numerato; aggiornarlo quando un punto si chiude o ne nasce uno.
-- **Lezioni**: [`docs/lezioni.md`](docs/lezioni.md): misure, scelte, cose provate e scartate (da non rifare), classi di crash già viste, strumenti. Leggerlo prima di proporre un approccio.
-- **Adesso** (la patch su Atmosphère 1.12.1 funziona: Netflix con DRM provato il 21 ottobre), in ordine: pulizia di `programs.txt` e dei test, modalità "app Netflix", l'errore di YouTube a 60 s, l'errore `DISK: Cannot write to disk` di Blink.
+- **Plan**: [`docs/plan.md`](docs/plan.md), numbered; update it when an item is closed or a new one appears.
+- **Lessons**: [`docs/lessons.md`](docs/lessons.md): measurements, choices, things tried and dropped (not to be redone), crash classes already seen, tools. Read it before proposing an approach.
+- **Now** (the patch on Atmosphère 1.12.1 works: Netflix with DRM tested on 21 October), in order: cleaning up `programs.txt` and the tests, the "Netflix app" mode, YouTube's error at 60 s, Blink's `DISK: Cannot write to disk` error.
