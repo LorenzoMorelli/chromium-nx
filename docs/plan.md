@@ -60,4 +60,4 @@ C. **Evaluate a "light" version for Netflix, like the official YouTube app for t
 
 ## A possible order
 
-A and B wait for a run on the console; then A2 (the menu); C is an evaluation to do with B in hand. Then 1 decides whether YouTube is usable beyond the first minute; 3 is small and done on the bench.
+A, B, A2, C and 3 are done (22 October). Next: the bench measurement of 6 (google.com and YouTube with and without the DevTools pipe), which decides whether 6 comes before 1 and 2 (YouTube); 3b and 3c are to be seen in an ordinary run on the console, and 16 is a free try for the same run. The robustness items (8-13) wait for evidence that they matter.
