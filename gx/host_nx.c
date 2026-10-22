@@ -5,9 +5,9 @@
  * On the SD card:
  *   sdmc:/gx/sysroot/      copied to the root of the LKL filesystem
  *   sdmc:/gx/programs.txt  one command per line: the first runs, the others
- *                          are a menu when L or R is held at the start (always
- *                          with a line "#menu"), each under the name in
- *                          brackets if it starts with one. Before the
+ *                          are a menu of tiles (nx/menu.c) when L or R is held
+ *                          at the start (always with a line "#menu"), each
+ *                          under the name in brackets if it starts with one. Before the
  *                          program: -t traces the guest's syscalls, -b gives
  *                          a headless Chromium the screen and the controls
  *                          (cdp.c; the keys are at host_input()), -w is a
@@ -57,6 +57,7 @@
 #include "glwin.h"
 #include "video.h"
 #include "gfuse.h"
+#include "nx/menu.h"
 
 /* Where everything is on the SD card: the root image next to the program, the
  * log, and programs.txt if there is to be a menu. */
@@ -187,9 +188,31 @@ static Mutex print_lock, mem_lock, screen_lock;
 static FILE *log_file;
 static volatile int finished;
 static volatile int faulted;     /* a thread died in a fault and is parked */
+static volatile int stopped;     /* a thread of the host's stopped (stop_here()) */
 static volatile int kernel_up;   /* lkl_start_kernel() has returned */
 static volatile int console_on = 1;   /* changed under screen_lock */
 static volatile Handle screen_owner;  /* who has screen_lock for the console */
+
+/* A browser's entry has a loading screen instead of the console until its
+ * window takes the screen (nx/menu.c): what is written meanwhile goes to the
+ * log, and the last of it is kept, for the console to show should the start
+ * end before a window does (a fault, an exit). */
+static volatile int loading;          /* changed under screen_lock */
+static Framebuffer loading_fb;
+static char loading_label[64];
+static int loading_length;
+static char console_kept[4096];       /* under print_lock */
+static size_t console_kept_length;
+
+/* libnx's console font: the letters of the menu and of the loading screen. */
+extern const u8 default_font_bin[];
+
+/* screen_lock in hand. */
+static void loading_off(void)
+{
+	framebufferClose(&loading_fb);
+	loading = 0;
+}
 
 /*
  * The console and whoever takes the screen from it. The console draws under
@@ -215,9 +238,13 @@ static void console_off(void)
 	console_on = 0;
 	if (!locked) {
 		/* The thread that draws is stuck: take the window as it is. */
+		loading = 0;
 		nwindowReleaseBuffers(nwindowGetDefault());
 	} else {
-		consoleExit(NULL);
+		if (loading)
+			loading_off();
+		else
+			consoleExit(NULL);
 		mutexUnlock(&screen_lock);
 	}
 	if (printing)
@@ -229,10 +256,49 @@ static void console_back(void)
 	if (!mutexTryLock(&screen_lock))
 		return;
 	if (!console_on) {
+		if (loading)
+			loading_off();
 		consoleInit(NULL);
 		console_on = 1;
 	}
 	mutexUnlock(&screen_lock);
+}
+
+/* In main(), before the other threads: the loading screen for the entry
+ * labelled so, instead of the console. */
+static void loading_on(const char *label, int length)
+{
+	mutexLock(&screen_lock);
+	consoleExit(NULL);
+	if (R_SUCCEEDED(framebufferCreate(&loading_fb, nwindowGetDefault(), 1280, 720, PIXEL_FORMAT_RGBA_8888, 2))) {
+		framebufferMakeLinear(&loading_fb);
+		snprintf(loading_label, sizeof(loading_label), "%.*s", length, label);
+		loading_length = strlen(loading_label);
+		console_on = 0;
+		loading = 1;
+	} else {
+		consoleInit(NULL);
+	}
+	mutexUnlock(&screen_lock);
+}
+
+/* The display thread's: the start ended before a window came. The console
+ * again, with the last of what was written meanwhile, from a line's start. */
+static void loading_to_console(void)
+{
+	mutexLock(&print_lock);
+	mutexLock(&screen_lock);
+	if (loading) {
+		const char *from = memchr(console_kept, '\n', console_kept_length);
+
+		loading_off();
+		consoleInit(NULL);
+		console_on = 1;
+		from = from ? from + 1 : console_kept;
+		fwrite(from, 1, console_kept + console_kept_length - from, stdout);
+	}
+	mutexUnlock(&screen_lock);
+	mutexUnlock(&print_lock);
 }
 
 /* ---------- console, logging ---------- */
@@ -259,6 +325,22 @@ void host_console_write(int fd, const void *buf, size_t len)
 			fwrite(buf, 1, len, stdout);
 		screen_owner = 0;
 		mutexUnlock(&screen_lock);
+	} else if (loading) {
+		/* Kept: the last 4 KB, the older half let go when full. */
+		if (len > sizeof(console_kept))
+			buf = (const char *)buf + len - sizeof(console_kept), len = sizeof(console_kept);
+		if (console_kept_length + len > sizeof(console_kept)) {
+			size_t drop = console_kept_length + len - sizeof(console_kept);
+
+			if (drop < sizeof(console_kept) / 2)
+				drop = sizeof(console_kept) / 2;
+			if (drop > console_kept_length)
+				drop = console_kept_length;
+			memmove(console_kept, console_kept + drop, console_kept_length - drop);
+			console_kept_length -= drop;
+		}
+		memcpy(console_kept + console_kept_length, buf, len);
+		console_kept_length += len;
 	}
 	print_stage = 2;
 	if (log_file) {
@@ -4236,6 +4318,7 @@ static void report_kernel_use(void);
 static void stop_here(void)
 {
 	report_kernel_use();
+	stopped = 1;
 	host_log("This thread stops here. Close it from the HOME menu.\n");
 	sync_log();
 	for (;;)
@@ -4514,56 +4597,83 @@ static void set_clocks(void)
 }
 
 /* Returns the command chosen with the d-pad and A, or touched, or -1 if the
- * HOME menu asked to close. */
+ * HOME menu asked to close or + was pressed. The menu is tiles drawn in a
+ * framebuffer of its own (nx/menu.c): the console has the screen before and
+ * after it. */
 static int menu(PadState *pad)
 {
-	int choice = 0, drawn = -1, touching = 1;
+	const char *labels[MAX_COMMANDS];
+	int lengths[MAX_COMMANDS];
+	int lit = 0, pressed = 0, drawn = -1, touching = 1, held = -1, choice = -1;
+	Framebuffer fb;
 
+	for (int i = 0; i < command_count; i++) {
+		/* "[label] command" shows as its label. */
+		char *end = commands[i][0] == '[' ? strchr(commands[i], ']') : NULL;
+
+		labels[i] = commands[i] + (end ? 1 : 0);
+		lengths[i] = end ? (int)(end - commands[i] - 1) : (int)strcspn(commands[i], " ");
+	}
+	consoleExit(NULL);
+	if (R_FAILED(framebufferCreate(&fb, nwindowGetDefault(), 1280, 720, PIXEL_FORMAT_RGBA_8888, 2))) {
+		consoleInit(NULL);
+		return 0;
+	}
+	framebufferMakeLinear(&fb);
 	hidInitializeTouchScreen();
-	while (appletMainLoop()) {
+	while (choice < 0 && appletMainLoop()) {
 		HidTouchScreenState touch = { 0 };
 		u64 down;
 
-		if (drawn != choice) {
-			consoleClear();
-			printf("Chromium NX\n\n");
-			for (int i = 0; i < command_count; i++) {
-				/* "[label] command" shows as its label. */
-				char *end = commands[i][0] == '[' ? strchr(commands[i], ']') : NULL;
+		if (drawn != lit * 2 + pressed) {
+			u32 stride;
+			u32 *pixels = framebufferBegin(&fb, &stride);
 
-				if (end)
-					printf(" %c %.*s\n", i == choice ? '>' : ' ',
-					       (int)(end - commands[i] - 1), commands[i] + 1);
-				else
-					printf(" %c %.74s\n", i == choice ? '>' : ' ', commands[i]);
-			}
-			printf("\nUp/Down: choose   A: run   +: quit\n");
-			drawn = choice;
+			menu_draw(pixels, stride / sizeof(u32), 1280, 720, default_font_bin, labels, lengths,
+				  command_count, lit, pressed);
+			framebufferEnd(&fb);
+			drawn = lit * 2 + pressed;
 		}
-		consoleUpdate(NULL);
-		/* A finger on a line runs it: the commands are from the
-		 * console's third line. A finger already there when the menu
-		 * came does nothing. */
+		/* A finger on a tile lights it, and runs it when it leaves the
+		 * screen there. A finger already there when the menu came does
+		 * nothing. */
 		if (hidGetTouchScreenStates(&touch, 1) && touch.count) {
-			int line = (int)touch.touches[0].y / consoleGetDefault()->font.tileHeight - 2;
+			int at = menu_tile_at(1280, 720, command_count, touch.touches[0].x, touch.touches[0].y);
 
-			if (!touching && line >= 0 && line < command_count)
-				return line;
+			if (!touching && at >= 0) {
+				lit = held = at;
+				pressed = 1;
+			} else if (held >= 0 && at != held) {
+				pressed = 0;
+			} else if (held >= 0) {
+				pressed = 1;
+			}
 			touching = 1;
 		} else {
-			touching = 0;
+			if (held >= 0 && pressed)
+				choice = held;
+			touching = pressed = 0;
+			held = -1;
 		}
 		padUpdate(pad);
 		down = padGetButtonsDown(pad);
 		if (down & HidNpadButton_A)
-			return choice;
+			choice = lit;
+		if (down & HidNpadButton_Plus)
+			break;
+		if (down & HidNpadButton_AnyRight)
+			lit = menu_move(command_count, lit, 1, 0);
+		if (down & HidNpadButton_AnyLeft)
+			lit = menu_move(command_count, lit, -1, 0);
 		if (down & HidNpadButton_AnyDown)
-			choice = (choice + 1) % command_count;
+			lit = menu_move(command_count, lit, 0, 1);
 		if (down & HidNpadButton_AnyUp)
-			choice = (choice + command_count - 1) % command_count;
+			lit = menu_move(command_count, lit, 0, -1);
 		svcSleepThread(16666666ULL);
 	}
-	return -1;
+	framebufferClose(&fb);
+	consoleInit(NULL);
+	return choice;
 }
 
 static void kernel_print(const char *str, int len)
@@ -5256,11 +5366,26 @@ uint64_t host_vblank(uint64_t *when)
  * console may stop for good in there (see console_off()). */
 static void display(void *arg)
 {
+	int dots = -1;
+
 	for (;;) {
+		if (loading && (finished || faulted || stopped))
+			loading_to_console();
 		mutexLock(&screen_lock);
 		screen_owner = threadGetCurHandle();
-		if (console_on)
+		if (console_on) {
 			consoleUpdate(NULL);
+		} else if (loading && dots != (int)(armTicksToNs(armGetSystemTick()) / 400000000ULL % 4)) {
+			/* Drawn only when a dot comes or goes: the start needs
+			 * the processor more. */
+			u32 stride;
+			u32 *pixels = framebufferBegin(&loading_fb, &stride);
+
+			dots = (int)(armTicksToNs(armGetSystemTick()) / 400000000ULL % 4);
+			menu_loading(pixels, stride / sizeof(u32), 1280, 720, default_font_bin,
+				     loading_label, loading_length, dots);
+			framebufferEnd(&loading_fb);
+		}
 		screen_owner = 0;
 		mutexUnlock(&screen_lock);
 		svcSleepThread(16666666ULL);
@@ -5341,6 +5466,13 @@ int main(int argc, char **argv)
 		host_log("gx: cores: %d (mask %#x)\n", core_count, core_mask);
 	}
 
+	/* A browser with a label has a loading screen (after the words below,
+	 * which say whether it is a browser; the label is gone by then). */
+	char label[64] = "";
+
+	if (commands[choice][0] == '[' && strchr(commands[choice], ']'))
+		snprintf(label, sizeof(label), "%.*s", (int)(strchr(commands[choice], ']') - commands[choice] - 1),
+			 commands[choice] + 1);
 	if (commands[choice][0] == '[' && strchr(commands[choice], ']'))
 		memmove(commands[choice], strchr(commands[choice], ']') + 1,
 			strlen(strchr(commands[choice], ']')));
@@ -5380,6 +5512,8 @@ int main(int argc, char **argv)
 		host_log("gx: the command has more than %d words: %d left out\n", MAX_ARGS, words_left_out);
 	if (!guest_argc)
 		guest_argv[guest_argc++] = "/bin/hello";
+	if (browser && label[0])
+		loading_on(label, strlen(label));
 
 	/* Everything runs on created threads: on the main thread of a homebrew,
 	 * threadGetSelf() is not what LKL needs it to be (see nro/source/main.c). */
