@@ -155,6 +155,7 @@ uint64_t gmem_unit_states(uint64_t addr, char *text, size_t room);
 int gmem_page_state(uint64_t addr);
 const char *gmem_fault_refused(uint64_t addr, int *state, int *access);   /* why the last one was not turned around */
 void gmem_report_code_given_up(uint64_t addr);   /* who last unmapped code around addr */
+void gmem_report_mappings(uint64_t addr);        /* the large mappings around where the guest has nothing */
 /* The code last given up around addr, for a report that may neither take a
  * lock nor format text: whether there is one, and what it was. */
 int gmem_code_given_up_last(uint64_t addr, uint64_t *from, uint64_t *len, uint64_t *pc, uint64_t *lr);

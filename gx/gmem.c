@@ -1014,6 +1014,44 @@ static void note_given_up(uint64_t addr, uint64_t len, uint8_t state)
 }
 
 /*
+ * Large mappings and what is let go of: each mmap of 16 MB or more and each
+ * one refused, and each release() of 1 MB or more, with the syscall that
+ * asked. Said only when a thread faults where the guest has nothing
+ * (gmem_report_mappings()): run 163 wrote the first page of compiled code
+ * after V8's builtins into addresses gx did not have as the guest's.
+ */
+#define MAP_NOTES_MAX 256
+static struct map_note {
+	uint64_t addr, len, hint, pc, lr;
+	long ret;
+	int tid;
+	char op;         /* 'm' mmap, 'r' release by: 'u' munmap, 'f' a fixed mmap, 'p' an image's pool, 'g' gx */
+	char name[16];
+} map_notes[MAP_NOTES_MAX];
+static uint64_t map_notes_count;
+
+static void note_mapping(char op, uint64_t addr, uint64_t len, uint64_t hint, long ret)
+{
+	struct map_note *m = &map_notes[map_notes_count++ % MAP_NOTES_MAX];
+
+	memset(m, 0, sizeof(*m));
+	m->op = op;
+	m->addr = addr;
+	m->len = len;
+	m->hint = hint;
+	m->ret = ret;
+	if (caller) {
+		const struct gx_thread *t = (const struct gx_thread *)caller->ctx;
+
+		m->pc = caller->exit;
+		m->lr = caller->x30;
+		m->tid = t ? t->tid : 0;
+		if (t)
+			memcpy(m->name, t->name, sizeof(m->name));
+	}
+}
+
+/*
  * GX_TOUCH=1, a measure for the PC: how much of what files gx maps (each a
  * private copy read whole into the guest's memory) is ever touched. The pages
  * are loaded as always, then made inaccessible to the host; the first access
@@ -1087,6 +1125,8 @@ static void release(uint64_t addr, uint64_t len)
 	}
 	if (code >= 0)
 		note_given_up(addr, len, (uint8_t)code);
+	if (len >= (1UL << 20))
+		note_mapping(!caller ? 'g' : caller_op == 'm' ? 'f' : caller_op, addr, len, 0, 0);
 	count_committed(-(int64_t)committed, 0);
 	if (committed)
 		host_decommit((void *)addr, len);
@@ -1280,6 +1320,52 @@ void gmem_report_code_given_up(uint64_t addr)
 	if (!said)
 		host_log("  no code given up there among the last %lu (of %lu)\n",
 			 (unsigned long)n, (unsigned long)given_up_count);
+}
+
+/* For the report of a thread that faulted where the guest has nothing: how
+ * far that goes, and the large mappings and releases noted (note_mapping())
+ * that cover the address. Read without the lock, as above. */
+void gmem_report_mappings(uint64_t addr)
+{
+	uint64_t n = map_notes_count < MAP_NOTES_MAX ? map_notes_count : MAP_NOTES_MAX;
+	uint64_t p, first, last, pages;
+	int said = 0;
+
+	if (!arena || !in_arena(addr, 1) || PS(page_of(addr)))
+		return;
+	pages = arena_size / GX_PAGE;
+	p = page_of(addr);
+	/* 4 GB each way at most: the arena is mostly nothing. */
+	for (first = p; first > 0 && p - first < (4UL << 30) / GX_PAGE && !PS(first - 1); first--)
+		;
+	for (last = p; last + 1 < pages && last - p < (4UL << 30) / GX_PAGE && !PS(last + 1); last++)
+		;
+	host_log("  nothing of the guest's from %#lx to %#lx; page state before it %#x, after it %#x\n",
+		 (unsigned long)(arena + first * GX_PAGE), (unsigned long)(arena + (last + 1) * GX_PAGE),
+		 first > 0 ? PS(first - 1) : 0, last + 1 < pages ? PS(last + 1) : 0);
+	for (uint64_t i = map_notes_count; i > map_notes_count - n; i--) {   /* the latest first */
+		const struct map_note *m = &map_notes[(i - 1) % MAP_NOTES_MAX];
+		uint64_t from = m->op == 'm' && !m->addr ? m->hint : m->addr;
+
+		if ((addr < from || addr >= from + m->len) && m->ret >= 0)
+			continue;
+		if (said++ >= 12)
+			break;
+		if (m->op == 'm')
+			host_log("  mapping %lu of %lu: mmap of %#lx at %#lx (asked %#lx) = %ld, by [%d] %s, pc %#lx lr %#lx\n",
+				 (unsigned long)i, (unsigned long)map_notes_count, (unsigned long)m->len,
+				 (unsigned long)m->addr, (unsigned long)m->hint, m->ret, m->tid, m->name,
+				 (unsigned long)m->pc, (unsigned long)m->lr);
+		else
+			host_log("  mapping %lu of %lu: %s let go of %#lx+%#lx, by [%d] %s, pc %#lx lr %#lx\n",
+				 (unsigned long)i, (unsigned long)map_notes_count,
+				 m->op == 'u' ? "munmap" : m->op == 'f' ? "a fixed mmap" : m->op == 'p' ? "an image's pool" : "gx",
+				 (unsigned long)m->addr, (unsigned long)m->len, m->tid, m->name,
+				 (unsigned long)m->pc, (unsigned long)m->lr);
+	}
+	if (!said)
+		host_log("  no large mapping or release there among the last %lu (of %lu)\n",
+			 (unsigned long)n, (unsigned long)map_notes_count);
 }
 
 int gmem_code_given_up_last(uint64_t addr, uint64_t *from, uint64_t *len, uint64_t *pc, uint64_t *lr)
@@ -3078,6 +3164,8 @@ long gmem_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, uint64_
 	caller = from;
 	caller_op = 'm';
 	ret = do_mmap(addr, len, prot, flags, fd, off);
+	if (len >= (16UL << 20) || ret < 0)
+		note_mapping('m', ret < 0 ? 0 : (uint64_t)ret, len, addr, ret);
 	caller = NULL;
 	mem_unlock();
 	return ret;

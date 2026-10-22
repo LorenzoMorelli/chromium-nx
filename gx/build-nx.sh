@@ -181,7 +181,11 @@ if [ -e "$PC_OUT/chromium-full-switch.sqfs" ] && [ -e "$PC_OUT/chromium-full.cmd
 	# savings, with V8's limit raised from the 272 MB it gives (it is told
 	# 512 MB) and without V8's memory reducer, whose full collections of a
 	# page's live heap stalled the page for seconds and freed next to nothing.
-	G="--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu --enable-low-end-device-mode --js-flags=\"--max-old-space-size=400 --no-memory-reducer\" --force-gpu-mem-available-mb=64 --skia-resource-cache-limit-mb=32"
+	# And without what low-end mode tells V8 (--optimize-for-size, and with
+	# it a young generation of 1 MB): a collection on the page's thread at
+	# every megabyte; without it, half the stalls on Netflix and no more
+	# memory taken (runs 156 and 161).
+	G="--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu --enable-low-end-device-mode --js-flags=\"--max-old-space-size=400 --no-memory-reducer --no-optimize-for-size\" --force-gpu-mem-available-mb=64 --skia-resource-cache-limit-mb=32"
 	{
 		echo "#menu"
 		echo "[Chromium] $F $CMD $G https://www.google.com/"
@@ -189,8 +193,10 @@ if [ -e "$PC_OUT/chromium-full-switch.sqfs" ] && [ -e "$PC_OUT/chromium-full.cmd
 		# Widevine's licences are shared), its window without the
 		# browser's interface, so without an address bar for a touch to
 		# find (-A with an empty box); and without scroll bars, which
-		# stayed by the side of a video out of full screen (run 153).
-		echo "[Netflix] $F -A0,0,0,0 ${CMD#-A* } $G --hide-scrollbars --app=https://www.netflix.com/"
+		# stayed by the side of a video out of full screen (run 153). The
+		# page told the user wants less motion: fewer of its animations,
+		# a little less work for its thread (run 160).
+		echo "[Netflix] $F -A0,0,0,0 ${CMD#-A* } $G --hide-scrollbars --force-prefers-reduced-motion --app=https://www.netflix.com/"
 	} >"$APP/programs.txt"
 fi
 if [ -n "${DEV:-}" ]; then

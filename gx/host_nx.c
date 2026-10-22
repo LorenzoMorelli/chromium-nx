@@ -764,11 +764,32 @@ static int set_protection(size_t p, size_t n, int prot)
 			uint8_t was = flags_at(p) & PG_PERM;
 			size_t checked = (prot & GX_PROT_READ) && (was == P_RW || was == P_R) ? (run < 64 ? run : 64) : 0;
 
-			for (size_t i = 0; i < checked; i++)
+			/* Writers kept out first. V8 copies compiled code on its
+			 * own threads, without gx's lock: the first store of a
+			 * copy, the one that had made the unit writable, was not
+			 * there after another thread had the unit made code again
+			 * 0.2-0.3 ms later (runs 86, 95, 162: a function's first
+			 * 4-12 bytes, what the copy's later stores do not cover,
+			 * and a jump there faulted). Read-only, a thread still
+			 * copying faults and waits for its turn (gmem.c's lock,
+			 * which the turn holds) instead of storing into a page
+			 * mapped anew. Hashing the pages whole showed none changed
+			 * by the remapping itself (run 164); that and cleaning the
+			 * data cache first made a turn cost four times as much. */
+			rc = 0;
+			if (was == P_RW) {
+				rc = svcSetMemoryPermission((void *)addr, len, Perm_R);
+				if (R_SUCCEEDED(rc))
+					set_flags(p, run, PG_MAPPED | PG_DATA | P_R);
+			}
+			for (size_t i = 0; R_SUCCEEDED(rc) && i < checked; i++)
 				before[i] = page_signature(addr + i * GX_PAGE);
-			rc = svcUnmapProcessCodeMemory(self, addr, src, len);
+			if (R_SUCCEEDED(rc))
+				rc = svcUnmapProcessCodeMemory(self, addr, src, len);
 			/* Unmapped, the pages are the pool's again and nobody else's:
-			 * what they hold now is what is to be code. */
+			 * what they hold now is what is to be code; with the
+			 * writers kept out, the same as before, or the kernel's
+			 * remapping lost some of it. */
 			for (size_t i = 0; R_SUCCEEDED(rc) && i < checked; i++)
 				held[i] = page_signature(src + i * GX_PAGE);
 			if (R_SUCCEEDED(rc))
@@ -784,7 +805,7 @@ static int set_protection(size_t p, size_t n, int prot)
 					static int raced, lost;
 
 					if (held[i] != before[i])
-						raced++;   /* written by another thread meanwhile */
+						raced++;   /* the writers kept out: changed by the remapping */
 					if (after != held[i] && lost++ < 4) {
 						const volatile u32 *w = (const volatile u32 *)(addr + i * GX_PAGE);
 						unsigned zero = 0;
@@ -2948,6 +2969,7 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx)
 				host_log("  pages of the unit at %#lx: %s\n", (unsigned long)unit, states);
 		}
 		gmem_report_code_given_up(ctx->far.x);
+		gmem_report_mappings(ctx->far.x);
 		gmem_report_turns(ctx->far.x);
 		report_code_at(ctx->pc.x);
 		for (int i = 0; i < 29; i++)
