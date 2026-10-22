@@ -1689,13 +1689,8 @@ static void wl_thread(void *arg)
 		while (host_input(&in))
 			input(&in, (uint32_t)(now / 1000000));
 		if (address_touched && now - address_touched > ADDRESS_FOCUS_NS) {
-			static int told;
-
 			address_touched = 0;
 			edit_is_address = 1;
-			/* With cdp.c's: why the keyboard comes up, the first times. */
-			if (told++ < 20)
-				host_log("gx: the keyboard comes up: the address bar was touched or Y pressed\n");
 			edit_start();
 		}
 		switch (cdp_wanted(&in.x, &in.y)) {

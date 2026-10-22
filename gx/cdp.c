@@ -79,10 +79,6 @@ static const char page_script[] =
 	"var r=a.getBoundingClientRect(),d=devicePixelRatio,x=(r.left+r.width/2)*d,y=(r.top+r.height/2)*d;"
 	"if(r.width<1||r.height<1||x<0||y<0||x>=innerWidth*d||y>=innerHeight*d)return'';"
 	"return Math.round(x)+','+Math.round(y+screen.height-innerHeight*d)};"
-	/* What has the focus, for the log when the keyboard comes up. */
-	"window.__gxWhat=function(){var a=document.activeElement;"
-	"while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;"
-	"return a?(a.tagName+' '+(a.type||'')+' '+(a.id||'')+(a.isContentEditable?' editable':'')).slice(0,60):'nothing'};"
 	"document.addEventListener('click',function(v){"
 	"if(v.isTrusted&&(v.pointerType=='touch'||v.pointerType=='mouse')&&window.__gxText())window.__gxTap=Date.now()},true);"
 	/* Video is decoded by the processor here, and VP9 and AV1 cost it far
@@ -493,18 +489,6 @@ static void json_escape(char *out, size_t room, const char *text)
 	out[n] = 0;
 }
 
-/* Why the keyboard comes up, and on what, the first times: it came up on
- * Netflix with the page's own text in it, the site's name, on no field. */
-static void keyboard_why(const char *why, const char *message)
-{
-	static int told;
-	const char *what = strstr(message, "\"value\":\"gx-");
-
-	what = what ? strchr(what + 12, ':') : NULL;
-	if (told++ < 20 && what)
-		host_log("gx: the keyboard comes up: %s (%.*s)\n", why, (int)strcspn(what + 1, "\""), what + 1);
-}
-
 /* With a window: pages that appear are given the script, and what they say
  * is passed on to wl.c. */
 static void handle_window_message(const char *message)
@@ -569,14 +553,12 @@ static void handle_window_message(const char *message)
 			if (!strcmp(pages[i], id))
 				pages[i][0] = 0;
 	} else if (strstr(message, "\"value\":\"gx-tap-text:")) {
-		keyboard_why("text was touched", message);
 		__atomic_store_n(&wanted, CDP_KEYBOARD, __ATOMIC_SEQ_CST);
 	} else if (ask_deadline && strstr(message, "\"value\":\"gx-text:")) {
 		/* Only while the question is open: an answer that comes after
 		 * we stopped waiting has been acted on already. */
 		ask_answered("text: the keyboard");
 		ask_deadline = 0;
-		keyboard_why("A on text", message);
 		__atomic_store_n(&wanted, CDP_KEYBOARD, __ATOMIC_SEQ_CST);
 	} else if (ask_deadline && strstr(message, "\"value\":\"gx-click:")) {
 		int x, y;
@@ -944,7 +926,7 @@ static void cdp_thread(void *arg)
 				 * act on: they are the window's then (its address),
 				 * and no answer in half a second is Enter. */
 				snprintf(params, sizeof(params), "{\"expression\":\"(%s&&document.hasFocus())?"
-					 "(window.__gxText&&__gxText()?'gx-text:'+__gxWhat():"
+					 "(window.__gxText&&__gxText()?'gx-text:':"
 					 "(window.__gxPlace&&__gxPlace()?'gx-click:'+__gxPlace():'gx-other')):'gx-away'\","
 					 "\"returnByValue\":true}", seen);
 				page_command("Runtime.evaluate", params);
@@ -956,7 +938,7 @@ static void cdp_thread(void *arg)
 			    host_now_ns() > __atomic_load_n(&tap_check, __ATOMIC_SEQ_CST)) {
 				__atomic_store_n(&tap_check, 0, __ATOMIC_SEQ_CST);
 				snprintf(params, sizeof(params), "{\"expression\":\"(function(){var t=window.__gxTap;"
-					 "window.__gxTap=0;return %s&&t&&Date.now()-t<3000?'gx-tap-text:'+__gxWhat():'gx-tap-none'})()\","
+					 "window.__gxTap=0;return %s&&t&&Date.now()-t<3000?'gx-tap-text:':'gx-tap-none'})()\","
 					 "\"returnByValue\":true}", seen);
 				page_command("Runtime.evaluate", params);
 			}
