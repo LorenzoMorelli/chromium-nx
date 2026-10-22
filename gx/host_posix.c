@@ -1573,7 +1573,7 @@ int main(int argc, char **argv)
 	gx_started_ns = host_now_ns();
 	struct stat root;
 	int disk_id = -1, profile_id = -1;
-	int arg = 1, net = 0, net_id = -1, browser = 0, wayland = 0, cpu_count = 0, ret;
+	int arg = 1, net = 0, net_id = -1, browser = 0, wayland = 0, cpu_count = 0, zoom_percent = 0, ret;
 
 	for (; arg < argc && argv[arg][0] == '-'; arg++) {
 		if (!strcmp(argv[arg], "-t"))
@@ -1584,6 +1584,10 @@ int main(int argc, char **argv)
 			browser = 1;
 		else if (!strcmp(argv[arg], "-w"))
 			wayland = 1;
+		else if (!strcmp(argv[arg], "-P"))
+			cdp_no_previews = 1;
+		else if (!strncmp(argv[arg], "-Z", 2))
+			zoom_percent = atoi(argv[arg] + 2);
 		else if (!strcmp(argv[arg], "-p") && arg + 1 < argc)
 			profile_path = argv[++arg];
 		else if (!strcmp(argv[arg], "-A") && arg + 1 < argc) {
@@ -1699,8 +1703,13 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	populate_root();
+	for (int i = arg + 1; i < argc; i++)
+		if (!strncmp(argv[i], "--app=", 6))
+			cdp_app_url = argv[i] + 6;
 	if (profile_mounted)
 		unlock_profile();
+	if (browser && profile_mounted)
+		cdp_zoom_profile(zoom_percent);
 	/* The browser's downloads, extensions and temporary files in the
 	 * folder GX_SD names, if it does: the card's on the console. */
 	if (browser && profile_mounted && getenv("GX_SD") && getenv("GX_SD")[0] &&

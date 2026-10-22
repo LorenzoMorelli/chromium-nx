@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <lkl.h>
 #include "gx.h"
 #include "cdp.h"
@@ -129,6 +130,17 @@ static const char page_script[] =
 	"v=v.filter(function(x){return!no.test(x.contentType||'')&&!tall(x.contentType||'',720)});"
 	"return v.length?Object.assign({},c,{videoCapabilities:v}):null}).filter(Boolean);"
 	"return l.length?ka.call(this,k,l):Promise.reject(new DOMException('Unsupported keySystem or supportedConfigurations.','NotSupportedError'))},ka)"
+	/* With -P (cdp_no_previews, the Netflix entry's), Netflix's previews
+	 * are not played: away from its player (/watch/), play() is refused
+	 * as when autoplay is blocked, and what starts by itself is paused.
+	 * Each is video the processor decrypts and the page drives; the user
+	 * found the entry better so (run 168, plan item C). */
+	";var np=0;if(np&&location.host=='www.netflix.com'){var pv=function(){return!/^\\/watch\\//.test(location.pathname)},"
+	"nr=0,np2=0,pl=HTMLMediaElement.prototype.play;HTMLMediaElement.prototype.play=nat(function play(){"
+	"if(pv()){nr++;return Promise.reject(new DOMException('play() can only be initiated by a user gesture.','NotAllowedError'))}return pl.apply(this,arguments)},pl);"
+	"document.addEventListener('play',function(v){if(pv()&&v.target.pause){np2++;v.target.pause()}},true);"
+	/* For the diagnostics (buffered_script): play() refused, videos paused. */
+	"window.__gxNP=function(){return nr+'/'+np2}}"
 	/* The Chrome Web Store installs through an API of its own
 	 * (webstorePrivate), which Chromium in one process does not give its
 	 * pages: "Add to Chrome" stays greyed. The button is given back and
@@ -147,6 +159,144 @@ static const char page_script[] =
 	"+'&acceptformat=crx3&x=id%3D'+i+'%26installsource%3Dondemand%26uc'},true)}"
 	"})()";
 static char session[128];   /* the page we are attached to, once we are */
+
+int cdp_no_previews;
+const char *cdp_app_url;
+
+/*
+ * The last page closed (the X of the last tab) was the end of the browser,
+ * with nothing on the screen but black (the user). The browser of the
+ * Chromium entry is kept alive without windows (--keep-alive-for-test)
+ * and a window opened again when no page has been left for a second (a page
+ * that is only replaced is gone for less), with a new tab or the app's
+ * address. Not while the session ends (gx_end_session()).
+ */
+static volatile int session_ending;
+static uint64_t pageless_since, reopened_at;
+static void send_command(const char *to, const char *method, const char *params);
+
+void cdp_session_ends(void)
+{
+	session_ending = 1;
+}
+
+/*
+ * -Z<percent>: the app's site (--app=) zoomed so much, as the browser's menu
+ * does it: an entry of the profile's per-site zooms (Preferences), written
+ * before the browser starts. Netflix at 125% has a narrower layout, fewer
+ * titles a row, a quarter fewer elements for its page's thread (plan item C,
+ * run 171). A zoom the user set for the site is kept: only a site with none
+ * is given one. Chromium writes Preferences as JSON with no spaces.
+ */
+/* ln(x), for the zooms there are (0.25-5): 2 atanh((x-1)/(x+1)) as a
+ * series, without libm, which the bench's gx does not link. */
+static double ln(double x)
+{
+	double y = (x - 1) / (x + 1), term = y, sum = 0;
+
+	for (int k = 1; k < 200; k += 2, term *= y * y)
+		sum += term / k;
+	return 2 * sum;
+}
+
+void cdp_zoom_profile(int percent)
+{
+	static const char path[] = "/root/profile/Default/Preferences", key[] = "\"per_host_zoom_levels\":{\"x\":{";
+	char host[128], entry[300], *text, *out, *at;
+	const char *from, *to, *add, *close = "";
+	long n = 0, got, size = 4 << 20;
+	time_t now = time(NULL);
+	int fd;
+
+	if (!percent || !cdp_app_url || !(from = strstr(cdp_app_url, "://")))
+		return;
+	from += 3;
+	to = from + strcspn(from, "/:?#");
+	if (to == from || to - from >= (long)sizeof(host))
+		return;
+	snprintf(host, sizeof(host), "%.*s", (int)(to - from), from);
+	fd = lkl_sys_open(path, LKL_O_RDONLY, 0);
+	if (fd < 0) {
+		host_log("gx: zoom: the profile has no Preferences yet: %s at 100%%\n", host);
+		return;
+	}
+	text = malloc(size);
+	out = malloc(size + 1024);
+	while (text && n < size - 1 && (got = lkl_sys_read(fd, text + n, size - 1 - n)) > 0)
+		n += got;
+	lkl_sys_close(fd);
+	if (!text || !out || n <= 0 || n >= size - 1 || text[0] != '{') {
+		free(text);
+		free(out);
+		return;
+	}
+	text[n] = 0;
+	snprintf(entry, sizeof(entry), "\"%s\":{\"last_modified\":\"%lld\",\"zoom_level\":%.17g}", host,
+		 (long long)(now > 1000000000 ? now + 11644473600LL : 13400000000LL) * 1000000,
+		 ln(percent / 100.0) / ln(1.2));
+	if ((at = strstr(text, key))) {
+		char mine[160];
+
+		snprintf(mine, sizeof(mine), "\"%s\":{", host);
+		if (strstr(at, mine) && strstr(at, mine) < strstr(at, "}}}")) {
+			host_log("gx: zoom: %s keeps the zoom it has\n", host);
+			free(text);
+			free(out);
+			return;
+		}
+		at += strlen(key);
+		add = entry;
+	} else if ((at = strstr(text, "\"partition\":{"))) {
+		at += strlen("\"partition\":{");
+		add = "\"per_host_zoom_levels\":{\"x\":{";
+		close = "}}";
+	} else {
+		at = text + 1;
+		add = "\"partition\":{\"per_host_zoom_levels\":{\"x\":{";
+		close = "}}}";
+	}
+	/* What comes in, and a comma if something follows it in its object. */
+	n = snprintf(out, size + 1024, "%.*s%s%s%s%s%s", (int)(at - text), text, add,
+		     add == entry ? "" : entry, close, *at == '}' ? "" : ",", at);
+	fd = lkl_sys_open(path, LKL_O_WRONLY | LKL_O_TRUNC, 0);
+	if (fd >= 0 && lkl_sys_write(fd, out, n) == n)
+		host_log("gx: zoom: %s at %d%% in the profile\n", host, percent);
+	else
+		host_log("gx: zoom: Preferences could not be written\n");
+	if (fd >= 0)
+		lkl_sys_close(fd);
+	free(text);
+	free(out);
+}
+
+static void reopen_check(void)
+{
+	char params[600];
+	int left = 0;
+
+	for (int i = 0; i < MAX_PAGES; i++)
+		left += pages[i][0] != 0;
+	if (left || !page_count || session_ending) {
+		pageless_since = reopened_at = 0;
+		return;
+	}
+	/* Once asked, the window may take a while: the bench took more than a
+	 * second, and two came. */
+	if (reopened_at && host_now_ns() - reopened_at < 30000000000ULL)
+		return;
+	if (!pageless_since) {
+		pageless_since = host_now_ns();
+		return;
+	}
+	if (host_now_ns() - pageless_since < 1000000000ULL)
+		return;
+	pageless_since = 0;
+	reopened_at = host_now_ns();
+	snprintf(params, sizeof(params), "{\"url\":\"%.500s\",\"newWindow\":true}",
+		 cdp_app_url ? cdp_app_url : "chrome://newtab/");
+	send_command("", "Target.createTarget", params);
+	host_log("gx: the last page was closed: a window again, with %s\n", cdp_app_url ? cdp_app_url : "a new tab");
+}
 
 /*
  * How smooth it is, written to the log every few seconds: how many pictures
@@ -385,7 +535,16 @@ static void handle_window_message(const char *message)
 		if (slot < 0)
 			return;
 		strcpy(pages[slot], id);
-		json_escape(script, sizeof(script), page_script);
+		{
+			/* -P turns the previews' part on: "np=0" is in it once. */
+			static char source[sizeof(page_script)];
+			char *np;
+
+			memcpy(source, page_script, sizeof(page_script));
+			if (cdp_no_previews && (np = strstr(source, "var np=0;")))
+				np[7] = '1';
+			json_escape(script, sizeof(script), source);
+		}
 		send_command(id, "Page.enable", "{}");
 		if (gx_diag)
 			send_command(id, "Performance.enable", "{}");
@@ -583,16 +742,17 @@ static void handle_input(const struct cdp_input *in)
 #define METRICS_EVERY 30000000000ULL
 static int metrics_first_id, metrics_last_id;
 static const char buffered_script[] =
-	"(()=>{let s=0,n=0;for(const v of document.querySelectorAll('video')){n++;"
+	"(()=>{let s=0,n=0,p=0;for(const v of document.querySelectorAll('video')){n++;p+=!v.paused;"
 	"for(let i=0;i<v.buffered.length;i++)s+=v.buffered.end(i)-v.buffered.start(i)}"
 	"const m=performance.memory;"
-	"return 'gx-buf:'+n+':'+s.toFixed(0)+':'+(m?m.jsHeapSizeLimit>>20:0)})()";
+	"return 'gx-buf:'+n+':'+s.toFixed(0)+':'+(m?m.jsHeapSizeLimit>>20:0)+':'+p+':'+innerWidth+':'+devicePixelRatio"
+	"+':'+(window.__gxNP?__gxNP():'-')+':'+location.host+location.pathname.slice(0,24)})()";
 
 static void ask_metrics(void)
 {
 	static uint64_t asked;
 	uint64_t now = host_now_ns();
-	char params[512], script[400];
+	char params[1200], script[1024];
 
 	if (!gx_diag || !window || !page_count || now - asked < METRICS_EVERY)
 		return;   /* DevTools asks take the page's thread too: diagnostics only */
@@ -631,11 +791,17 @@ static void handle_metrics(const char *message)
 			 metric(message, "Nodes"), metric(message, "Documents"), metric(message, "Frames"),
 			 metric(message, "LayoutObjects"), metric(message, "JSEventListeners"));
 	} else if ((at = strstr(message, "gx-buf:"))) {
-		int videos = 0, seconds = 0, limit = 0;
+		int videos = 0, seconds = 0, limit = 0, playing = 0, width = 0;
+		double ratio = 0;
+		char previews[24] = "-", page[64] = "";
 
-		sscanf(at, "gx-buf:%d:%d:%d", &videos, &seconds, &limit);
-		if (videos)
-			host_log("gx: page: %d video elements, %d s of media buffered\n", videos, seconds);
+		sscanf(at, "gx-buf:%d:%d:%d:%d:%d:%lf:%23[^:]:%63[^\"]", &videos, &seconds, &limit, &playing, &width,
+		       &ratio, previews, page);
+		/* The page as wide as it thinks it is, at so many pixels to its
+		 * own (a zoom shows here: 1.50 at 150%), and with -P what was
+		 * kept from playing: play() refused / videos paused. */
+		host_log("gx: page: %s, %d wide at %.2f; %d video elements, %d playing, %d s of media buffered; "
+			 "previews stopped %s\n", page, width, ratio, videos, playing, seconds, previews);
 		{
 			static int said_limit;
 
@@ -717,6 +883,8 @@ static void cdp_thread(void *arg)
 		}
 		check_memory();
 		ask_metrics();
+		if (window)
+			reopen_check();
 		if (window) {
 			/* The page that is on the screen is the one that acts:
 			 * the others are told the same and know they are not it. */

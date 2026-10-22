@@ -234,7 +234,9 @@ if [ "${1:-}" = full ]; then
 	# address bar: the top of the screen is the page's.
 	address=$FULL_ADDRESS
 	case " $* " in *" --app="*) address=0,0,0,0 ;; esac
-	exec timeout ${GX_TIMEOUT:-300} $QEMU "$OUT/gx" ${GX_TRACE:+-t} -n -w -b -A $address \
+	# GX_NO_PREVIEWS=1: gx's -P, Netflix's previews not played; GX_ZOOM=125:
+	# gx's -Z125, the --app site zoomed.
+	exec timeout ${GX_TIMEOUT:-300} $QEMU "$OUT/gx" ${GX_TRACE:+-t} ${GX_NO_PREVIEWS:+-P} ${GX_ZOOM:+-Z$GX_ZOOM} -n -w -b -A $address \
 		-p "$OUT/profile-pc.ext4" -e LD_PRELOAD=${GX_PRELOAD-/lib/libgxvideo.so} \
 		-e XDG_RUNTIME_DIR=/run -e WAYLAND_DISPLAY=wayland-0 "$OUT/chromium-full-switch.sqfs" \
 		/usr/lib/chromium/chromium $FULL_FLAGS $gpu ${GX_JS---js-flags=--jitless} \

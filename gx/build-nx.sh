@@ -188,15 +188,22 @@ if [ -e "$PC_OUT/chromium-full-switch.sqfs" ] && [ -e "$PC_OUT/chromium-full.cmd
 	G="--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu --enable-low-end-device-mode --js-flags=\"--max-old-space-size=400 --no-memory-reducer --no-optimize-for-size\" --force-gpu-mem-available-mb=64 --skia-resource-cache-limit-mb=32"
 	{
 		echo "#menu"
-		echo "[Chromium] $F $CMD $G https://www.google.com/"
+		# Kept alive without windows (--keep-alive-for-test, a switch
+		# of Chromium's own): the X of the last tab ended the browser,
+		# the screen left black; gx opens a window again (cdp.c,
+		# reopen_check()). The Netflix entry has no tabs to close.
+		echo "[Chromium] $F $CMD $G --keep-alive-for-test https://www.google.com/"
 		# Netflix as an app: the same browser and profile (the login and
 		# Widevine's licences are shared), its window without the
 		# browser's interface, so without an address bar for a touch to
 		# find (-A with an empty box); and without scroll bars, which
 		# stayed by the side of a video out of full screen (run 153). The
 		# page told the user wants less motion: fewer of its animations,
-		# a little less work for its thread (run 160).
-		echo "[Netflix] $F -A0,0,0,0 ${CMD#-A* } $G --hide-scrollbars --force-prefers-reduced-motion --app=https://www.netflix.com/"
+		# a little less work for its thread (run 160). And no previews
+		# (-P, cdp.c): only the video chosen plays (run 168). At 125%
+		# (-Z125, in the profile unless the user zoomed it already): a
+		# narrower layout, fewer elements for the page (run 171).
+		echo "[Netflix] -P -Z125 $F -A0,0,0,0 ${CMD#-A* } $G --hide-scrollbars --force-prefers-reduced-motion --app=https://www.netflix.com/"
 	} >"$APP/programs.txt"
 fi
 if [ -n "${DEV:-}" ]; then

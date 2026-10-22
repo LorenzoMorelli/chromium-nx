@@ -11,7 +11,9 @@
  *                          program: -t traces the guest's syscalls, -b gives
  *                          a headless Chromium the screen and the controls
  *                          (cdp.c; the keys are at host_input()), -w is a
- *                          Wayland display for one with a window (wl.c), @<image>
+ *                          Wayland display for one with a window (wl.c), -P
+ *                          keeps Netflix's previews from playing (cdp.c), -Z125
+ *                          zooms the site of --app= to 125% (cdp.c), @<image>
  *                          takes an ext4 image of sdmc:/gx as the root instead
  *                          of the sysroot, ><file> copies a guest file to
  *                          sdmc:/gx when the guest exits
@@ -4478,6 +4480,7 @@ static void report_clocks(void)
 static const char *root_image_name;   /* @<image>: an ext4 image next to the program as the root */
 static const char *profile_name;      /* =<image>: one that is the guest's /root, and written */
 static int browser;                   /* -b: the program is a Chromium to drive (cdp.c) */
+static int zoom_percent;              /* -Z<percent>: its app's site zoomed (cdp_zoom_profile()) */
 static int cpu_count;                 /* -c<n>: processors the guest is told about */
 static int command_count;
 
@@ -4840,8 +4843,13 @@ static void run(void *arg)
 			host_exit(1);
 	}
 	populate_root();
+	for (int i = 0; i < guest_argc; i++)
+		if (!strncmp(guest_argv[i], "--app=", 6))
+			cdp_app_url = guest_argv[i] + 6;
 	if (profile_mounted)
 		unlock_profile();
+	if (browser && profile_mounted)
+		cdp_zoom_profile(zoom_percent);
 	/* The browser's downloads, extensions and temporary files on the
 	 * card, in the homebrew's folder: the profile's disk is small, and kept in memory. */
 	if (browser && profile_mounted && !gfuse_browser_folders(GX_DIR))
@@ -5489,6 +5497,10 @@ int main(int argc, char **argv)
 			browser = 1;
 		else if (!guest_argc && !strcmp(word, "-w"))
 			wayland = 1;
+		else if (!guest_argc && !strcmp(word, "-P"))
+			cdp_no_previews = 1;
+		else if (!guest_argc && !strncmp(word, "-Z", 2))
+			zoom_percent = atoi(word + 2);
 		else if (!guest_argc && !strncmp(word, "-A", 2)) {
 			int l, t, r, b;   /* -A<left>,<top>,<right>,<bottom>: the address bar */
 

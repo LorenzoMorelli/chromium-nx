@@ -68,6 +68,15 @@ int cdp_pointer(int frames);
 /* Pictures shown during the last whole second, for a host that wants to
  * display it. */
 extern int cdp_frames_per_second;
+/* -P: Netflix's previews are not played (the injected script). */
+extern int cdp_no_previews;
+/* The browser's --app=<address>, if it has one: what a window opened again
+ * shows (cdp_app_url), and the session ending, when none is to be. */
+extern const char *cdp_app_url;
+void cdp_session_ends(void);
+/* -Z<percent>: the app's site zoomed so much in the profile, unless the user
+ * zoomed it already; before the browser starts. */
+void cdp_zoom_profile(int percent);
 
 /* What the host provides. Both are called from the one thread of cdp.c. */
 

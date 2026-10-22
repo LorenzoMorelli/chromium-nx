@@ -10,6 +10,7 @@
 #include <string.h>
 #include <lkl.h>
 #include "gx.h"
+#include "cdp.h"
 
 
 #define CLONE_VM 0x100
@@ -1234,6 +1235,7 @@ int gx_end_session(void)
 		link[n] = 0;
 		if (strcmp(link, want) || (lkl_sys_fcntl(fd, LKL_F_GETFL, 0) & LKL_O_ACCMODE) != LKL_O_WRONLY)
 			continue;
+		cdp_session_ends();   /* no window opened again from now on */
 		if (lkl_sys_write(fd, (char *)&sig, sizeof(sig)) != sizeof(sig))
 			return -1;
 		host_log("gx: the browser is told that the session ends (SIGTERM, fd %d)\n", fd);

@@ -149,8 +149,9 @@ void menu_draw(uint32_t *pixels, int stride, int w, int h, const uint8_t *font,
 		fill(pixels, stride, w, h, b, RADIUS, 0, i != lit ? TILE : pressed ? TILE_HELD : TILE_LIT);
 		if (i == lit)
 			fill(pixels, stride, w, h, b, RADIUS, BORDER, BORDER_LIT);
-		/* As large as fits, two dots at least; a longer label is cut. */
-		while (scale > 2 && (len * 16 * scale > b.w - 48 || 16 * scale > b.h - 24))
+		/* As large as fits; a label longer than that at the font's own
+		 * size is cut. */
+		while (scale > 1 && (len * 16 * scale > b.w - 48 || 16 * scale > b.h - 24))
 			scale--;
 		if (len * 16 * scale > b.w - 48)
 			len = (b.w - 48) / (16 * scale);
