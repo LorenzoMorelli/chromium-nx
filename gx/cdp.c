@@ -126,15 +126,26 @@ static const char page_script[] =
 	"v=v.filter(function(x){return!no.test(x.contentType||'')&&!tall(x.contentType||'',720)});"
 	"return v.length?Object.assign({},c,{videoCapabilities:v}):null}).filter(Boolean);"
 	"return l.length?ka.call(this,k,l):Promise.reject(new DOMException('Unsupported keySystem or supportedConfigurations.','NotSupportedError'))},ka)"
-	/* With -P (cdp_no_previews, the Netflix entry's), Netflix's previews
-	 * are not played: away from its player (/watch/), play() is refused
-	 * as when autoplay is blocked, and what starts by itself is paused.
-	 * Each is video the processor decrypts and the page drives; the user
-	 * found the entry better so (run 168, plan item C). */
-	";var np=0;if(np&&location.host=='www.netflix.com'){var pv=function(){return!/^\\/watch\\//.test(location.pathname)},"
+	/* With -P (cdp_no_previews, the apps' entry) the sites' previews are
+	 * not played: play() is refused as when autoplay is blocked, and what
+	 * starts by itself is paused. Each is video the processor decodes, or
+	 * decrypts, and the page drives; the user found Netflix better so (run
+	 * 168, plan item C). On Netflix a video plays only in its player
+	 * (/watch/), whose play() comes long after the click. Elsewhere a
+	 * video plays within 15 s of a touch, a click or Enter (A clicks; the
+	 * d-pad's arrows do not count, nor does the pointer passing over), or
+	 * when it fills most of the window; once played so, the same element
+	 * plays freely (the next video of a list in the same player). Not
+	 * <audio>: music goes on from one track to the next by itself. */
+	";var np=0;if(np){var nf=location.host=='www.netflix.com',ui=-1e9,ok=new WeakSet(),"
+	"mk=function(e){if(e.type!='keydown'||e.key=='Enter'||e.key==' ')ui=performance.now()};"
+	"['pointerdown','click','keydown'].forEach(function(t){addEventListener(t,mk,true)});"
+	"var pv=function(v){if(nf)return!/^\\/watch\\//.test(location.pathname);"
+	"if(v.tagName!='VIDEO'||ok.has(v))return false;var r=v.getBoundingClientRect();"
+	"if(performance.now()-ui<15000||document.fullscreenElement||r.width*r.height>=innerWidth*innerHeight*.6){ok.add(v);return false}return true},"
 	"nr=0,np2=0,pl=HTMLMediaElement.prototype.play;HTMLMediaElement.prototype.play=nat(function play(){"
-	"if(pv()){nr++;return Promise.reject(new DOMException('play() can only be initiated by a user gesture.','NotAllowedError'))}return pl.apply(this,arguments)},pl);"
-	"document.addEventListener('play',function(v){if(pv()&&v.target.pause){np2++;v.target.pause()}},true);"
+	"if(pv(this)){nr++;return Promise.reject(new DOMException('play() can only be initiated by a user gesture.','NotAllowedError'))}return pl.apply(this,arguments)},pl);"
+	"document.addEventListener('play',function(v){if(v.target.pause&&pv(v.target)){np2++;v.target.pause()}},true);"
 	/* For the diagnostics (buffered_script): play() refused, videos paused. */
 	"window.__gxNP=function(){return nr+'/'+np2}}"
 	/* The Chrome Web Store installs through an API of its own

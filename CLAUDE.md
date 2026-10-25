@@ -20,7 +20,7 @@ English is the project's language: code, comments, log messages, commit messages
 ## How it is built
 
 - `gx/gelf.c` loads the guest's ELFs and finds the svcs in their code; `gx/gsys.c` the system calls (most go to LKL, some gx does itself: futex, mmap, priorities, sysinfo...); `gx/gmem.c` the guest's memory (a 512 GB arena, W^X for the JIT, the pool); `gx/host_nx.c` and `nro/source/nx_host.c` the Horizon side; `gx/host_posix.c` the PC side; `gx/wl.c` the Wayland compositor; `gx/glwin.c` EGL/GL; `gx/video.c` + `gx/guest/` the host's H.264 decoder; `gx/nat.c` the network; `gx/gfuse.c` the SD card's folders in the guest; `gx/readahead.c` reading the system image ahead; `gx/cdp.c` DevTools.
-- On the SD card (`sdmc:/switch/chromium-nx/`): `chromium-nx.nro`, `chromium-full.sqfs` (the system, zstd squashfs), `profile.ext4` (a 256 MB profile, kept in memory and written behind), `programs.txt` (the menu: one entry per line, gx's options before the program), `downloads/`, `extensions/`, `cache/`, `tmp/` (on the card, through gfuse).
+- On the SD card (`sdmc:/switch/chromium-nx/`): `chromium-nx.nro`, `chromium-full.sqfs` (the system, zstd squashfs), `profile.ext4` (a 256 MB profile, kept in memory and written behind), `programs.txt` (the menu: one entry per line, gx's options before the program; `#app` the entry of the apps added from the menu), `apps.txt` (those apps, written by gx), `downloads/`, `extensions/`, `cache/`, `tmp/` (on the card, through gfuse).
 - Thread priorities, chosen after many runs: audio 0x2D, the drawing chain and the I/O threads 0x3A, the page and the workers 0x3B in time slices, whoever holds LKL's processor 0x2C. Read `docs/lessons.md` before touching them.
 
 ## Build
@@ -57,4 +57,4 @@ Chromium under qemu-user with the real gx and LKL: `build-chromium.sh full URL [
 
 - **Plan**: [`docs/plan.md`](docs/plan.md), numbered; update it when an item is closed or a new one appears.
 - **Lessons**: [`docs/lessons.md`](docs/lessons.md): measurements, choices, things tried and dropped (not to be redone), crash classes already seen, tools. Read it before proposing an approach.
-- **Now** (the patch on Atmosphère 1.12.1 works: Netflix with DRM tested on 21 October), in order: a console run for the cleaned-up `programs.txt` and the "Netflix app" mode (done on the bench, 22 October), the graphical menu, YouTube's error at 60 s, Blink's `DISK: Cannot write to disk` error.
+- **Now** (the patch on Atmosphère 1.12.1 works: Netflix with DRM tested on 21 October), in order: the bench measurement of item 6 (DevTools), then YouTube's error at 60 s. Netflix is no longer an entry of its own: apps are added from the menu (plan item A3, version 0.2.0).

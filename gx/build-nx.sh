@@ -146,13 +146,14 @@ ${CROSS}g++ -specs=$DEVKITPRO/libnx/switch.specs -g $ARCH $WRAP -Wl,-Map,"$OUT/g
 	$objs "$OUT/lkl-nro.o" -L$PORTLIBS/lib -L$DEVKITPRO/libnx/lib \
 	-lavcodec -ldav1d -lswresample -lavutil \
 	-lEGL -lGLESv2 -lglapi -ldrm_nouveau -lpng -lturbojpeg -lz -lnx -lm -o "$OUT/gx.elf"
-nacptool --create "Chromium NX" "shodowlo" "0.1" "$OUT/gx.nacp"
+nacptool --create "Chromium NX" "shodowlo" "0.2.0" "$OUT/gx.nacp"
 elf2nro "$OUT/gx.elf" "$OUT/gx.nro" --nacp="$OUT/gx.nacp" --icon="$SRC/nx/icon.jpg"
 
 echo "== SD card"
 # Everything is in one folder of the card, sdmc:/switch/chromium-nx: the
 # program, Chromium's root image, and the log it writes. programs.txt is the
-# menu of what to run: Chromium and Netflix; with DEV=1 also rawsvc, the test
+# menu of what to run: Chromium, and the apps the user adds from the menu (its
+# + tile, kept in apps.txt); with DEV=1 also rawsvc, the test
 # of the Mesosphere patch to run after an Atmosphère update, and the guest
 # programs build-pc.sh made, which it needs.
 APP=$DIST/switch/chromium-nx
@@ -191,19 +192,21 @@ if [ -e "$PC_OUT/chromium-full-switch.sqfs" ] && [ -e "$PC_OUT/chromium-full.cmd
 		# Kept alive without windows (--keep-alive-for-test, a switch
 		# of Chromium's own): the X of the last tab ended the browser,
 		# the screen left black; gx opens a window again (cdp.c,
-		# reopen_check()). The Netflix entry has no tabs to close.
+		# reopen_check()). The apps have no tabs to close.
 		echo "[Chromium] $F $CMD $G --keep-alive-for-test https://www.google.com/"
-		# Netflix as an app: the same browser and profile (the login and
-		# Widevine's licences are shared), its window without the
-		# browser's interface, so without an address bar for a touch to
-		# find (-A with an empty box); and without scroll bars, which
-		# stayed by the side of a video out of full screen (run 153). The
-		# page told the user wants less motion: fewer of its animations,
-		# a little less work for its thread (run 160). And no previews
-		# (-P, cdp.c): only the video chosen plays (run 168). At 125%
-		# (-Z125, in the profile unless the user zoomed it already): a
-		# narrower layout, fewer elements for the page (run 171).
-		echo "[Netflix] -P -Z125 $F -A0,0,0,0 ${CMD#-A* } $G --hide-scrollbars --force-prefers-reduced-motion --app=https://www.netflix.com/"
+		# The apps (#app, host_nx.c): a site as an app, Netflix the
+		# first, with --app=<its address> after this. The same browser
+		# and profile (the logins and Widevine's licences are shared),
+		# its window without the browser's interface, so without an
+		# address bar for a touch to find (-A with an empty box); and
+		# without scroll bars, which stayed by the side of a video out
+		# of full screen (run 153). The page told the user wants less
+		# motion: fewer of its animations, a little less work for its
+		# thread (run 160). And no previews (-P, cdp.c): only the video
+		# chosen plays (run 168). At 125% (-Z125, in the
+		# profile unless the user zoomed the site already): a narrower
+		# layout, fewer elements for the page (run 171).
+		echo "#app -P -Z125 $F -A0,0,0,0 ${CMD#-A* } $G --hide-scrollbars --force-prefers-reduced-motion"
 	} >"$APP/programs.txt"
 fi
 if [ -n "${DEV:-}" ]; then

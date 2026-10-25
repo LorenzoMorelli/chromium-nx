@@ -12,11 +12,15 @@
  *                          a headless Chromium the screen and the controls
  *                          (cdp.c; the keys are at host_input()), -w is a
  *                          Wayland display for one with a window (wl.c), -P
- *                          keeps Netflix's previews from playing (cdp.c), -Z125
+ *                          keeps a site's previews from playing (cdp.c), -Z125
  *                          zooms the site of --app= to 125% (cdp.c), @<image>
  *                          takes an ext4 image of sdmc:/gx as the root instead
  *                          of the sysroot, ><file> copies a guest file to
- *                          sdmc:/gx when the guest exits
+ *                          sdmc:/gx when the guest exits. A line "#app
+ *                          <options and program>" is the entry of the apps
+ *                          the user adds from the menu (its + tile), with
+ *                          --app=<address> after it
+ *   sdmc:/gx/apps.txt      those apps, a line each: the address and the name
  *   sdmc:/gx/gx.log        everything gx and the guest print
  *
  * The screen is the text console until the guest creates an EGL window
@@ -4447,9 +4451,20 @@ static int import_tree(const char *host, const char *guest)
  * a command of its own, never run (runs 121-149). */
 #define COMMAND_SIZE 4096
 
-static char commands[MAX_COMMANDS][COMMAND_SIZE];
+/* The last one is for the app chosen, made from app_template. */
+static char commands[MAX_COMMANDS + 1][COMMAND_SIZE];
 static int commands_cut;                /* lines too long, left out: said in the log */
 static int always_menu;                /* programs.txt has a line "#menu" */
+/* The apps the user adds from the menu: a site in a window of its own, the
+ * entry of programs.txt's line "#app <gx's options and the program>" with
+ * --app=<address> after it. They are kept in apps.txt, a line each: the
+ * address, a space, the name. programs.txt is the user's and gx never
+ * writes it. */
+#define MAX_APPS 32
+#define APPS_FILE GX_DIR "/apps.txt"
+static char app_template[COMMAND_SIZE];
+static struct { char name[64], address[1024]; } apps[MAX_APPS];
+static int app_count;
 /* And "#cpu 1785", "#gpu 921", "#mem 1600" (MHz) ask for the clocks: the
  * three cores run at 1020 MHz by default, the most is what a game may ask
  * for (what RetroArch and sys-clk set). The nearest rate the system offers
@@ -4531,7 +4546,8 @@ static void read_commands(void)
 			always_menu = 1;
 		else if (!strcmp(line, "#diag"))
 			gx_diag = 1;
-
+		else if (!strncmp(line, "#app ", 5))
+			strcpy(app_template, line + 5);
 		else if (line[0] == '#') {
 			for (size_t i = 0; i < CLOCK_COUNT; i++)
 				if (!strncmp(line + 1, clocks[i].name, 3) && line[4] == ' ')
@@ -4544,6 +4560,50 @@ static void read_commands(void)
 	/* No list: no menu either, see main(). */
 	if (!command_count)
 		strcpy(commands[0], DEFAULT_COMMAND);
+}
+
+/* apps.txt, or what was being written in its place should the last save
+ * have stopped between the two (save_apps()). */
+static void read_apps(void)
+{
+	FILE *f = fopen(APPS_FILE, "r");
+	char line[1200];
+
+	if (!f)
+		f = fopen(APPS_FILE ".new", "r");
+	while (f && app_count < MAX_APPS && fgets(line, sizeof(line), f)) {
+		char *name;
+
+		line[strcspn(line, "\r\n")] = 0;
+		name = strchr(line, ' ');
+		if (!name || name == line || !name[1] || name - line >= (int)sizeof(apps[0].address))
+			continue;
+		*name++ = 0;
+		snprintf(apps[app_count].address, sizeof(apps[0].address), "%s", line);
+		snprintf(apps[app_count].name, sizeof(apps[0].name), "%s", name);
+		app_count++;
+	}
+	if (f)
+		fclose(f);
+}
+
+/* Written whole to apps.txt.new, which then takes apps.txt's place: the
+ * card's renames do not replace a file, so apps.txt is removed first, and
+ * read_apps() reads the new one if the start stopped in between. */
+static int save_apps(void)
+{
+	FILE *f = fopen(APPS_FILE ".new", "w");
+	int ok = f != NULL;
+
+	for (int i = 0; ok && i < app_count; i++)
+		ok = fprintf(f, "%s %s\n", apps[i].address, apps[i].name) > 0;
+	if (f && fclose(f))
+		ok = 0;
+	if (ok) {
+		remove(APPS_FILE);
+		ok = !rename(APPS_FILE ".new", APPS_FILE);
+	}
+	return ok;
 }
 
 /* The clocks programs.txt asks for, through clkrst as a game does; the
@@ -4599,24 +4659,89 @@ static void set_clocks(void)
 	host_log("gx: clocks:%s\n", text);
 }
 
-/* Returns the command chosen with the d-pad and A, or touched, or -1 if the
- * HOME menu asked to close or + was pressed. The menu is tiles drawn in a
- * framebuffer of its own (nx/menu.c): the console has the screen before and
- * after it. */
+/* A name and an address asked for with the system's keyboard, and the app
+ * added to the menu and to apps.txt; 0 if B left either keyboard. The
+ * address is asked for again until it is a whole one, without spaces or
+ * quotes, which would cut the command line. */
+static int apps_unsaved;   /* apps.txt could not be written: said in the log */
+
+static int add_app(void)
+{
+	char name[64], address[1024], *p;
+	const char *guide = "Full URL (https://...)";
+
+	if (!ask_text("App name", "", name, sizeof(name)))
+		return 0;
+	/* A ] would end the label of its entry ("[name] command"). */
+	for (p = name; *p; p++)
+		if (*p == ']' || *p == '\n' || *p == '\r')
+			*p = ')';
+	for (p = name; *p == ' '; p++)
+		;
+	memmove(name, p, strlen(p) + 1);
+	for (p = name + strlen(name); p > name && p[-1] == ' ';)
+		*--p = 0;
+	if (!name[0])
+		return 0;
+	address[0] = 0;
+	for (;;) {
+		char typed[sizeof(address)];
+
+		if (!ask_text(guide, address, typed, sizeof(typed)))
+			return 0;
+		snprintf(address, sizeof(address), "%s", typed);
+		if ((!strncmp(address, "https://", 8) && address[8]) || (!strncmp(address, "http://", 7) && address[7])) {
+			if (!strpbrk(address, " \"\t\r\n"))
+				break;
+			guide = "No spaces or quotes in the URL";
+		} else {
+			guide = "The URL starts with https://";
+		}
+	}
+	snprintf(apps[app_count].name, sizeof(apps[0].name), "%s", name);
+	snprintf(apps[app_count].address, sizeof(apps[0].address), "%s", address);
+	app_count++;
+	if (!save_apps())
+		apps_unsaved = 1;
+	return 1;
+}
+
+static void remove_app(int i)
+{
+	memmove(&apps[i], &apps[i + 1], (app_count - i - 1) * sizeof(apps[0]));
+	app_count--;
+	if (!save_apps())
+		apps_unsaved = 1;
+}
+
+/* How long A or a finger is held on an app for it to be removed. */
+#define LONG_PRESS_NS 800000000ULL
+/* How far a finger moves for it to scroll the tiles instead of touching one. */
+#define DRAG_PIXELS 24
+
+/* Returns the tile chosen with the d-pad and A, or touched, or -1 if the
+ * HOME menu asked to close or + was pressed: programs.txt's entries first,
+ * then the apps (command_count and on). The last tile, a +, adds an app
+ * (add_app()); A held or a finger held on an app asks whether to remove it.
+ * The menu is tiles drawn in a framebuffer of its own (nx/menu.c): the
+ * console has the screen before and after it. */
 static int menu(PadState *pad)
 {
-	const char *labels[MAX_COMMANDS];
-	int lengths[MAX_COMMANDS];
-	int lit = 0, pressed = 0, drawn = -1, touching = 1, held = -1, choice = -1;
+	const char *labels[MAX_COMMANDS + MAX_APPS + 1];
+	int lengths[MAX_COMMANDS + MAX_APPS + 1];
+	struct menu m = { labels, lengths };
+	int drawn[6] = { -1 }, choice = -1;
+	int removing = -1;         /* the app asked about, over the tiles */
+	/* A finger: the tile it came down on, where and when, and whether it
+	 * scrolls. One already there when the menu came, or when a keyboard
+	 * went, does nothing until it leaves. */
+	int ignored = 1, held = -1, dragging = 0, from_x = 0, from_y = 0, from_scroll = 0, last_x = 0, last_y = 0;
+	int touching = 0;
+	int show_lit = 0;          /* the tiles scrolled to the lit one, after the d-pad or an app added */
+	int a_tile = -1;           /* the tile A came down on, until it is let go */
+	u64 a_since = 0, touch_since = 0;
 	Framebuffer fb;
 
-	for (int i = 0; i < command_count; i++) {
-		/* "[label] command" shows as its label. */
-		char *end = commands[i][0] == '[' ? strchr(commands[i], ']') : NULL;
-
-		labels[i] = commands[i] + (end ? 1 : 0);
-		lengths[i] = end ? (int)(end - commands[i] - 1) : (int)strcspn(commands[i], " ");
-	}
 	consoleExit(NULL);
 	if (R_FAILED(framebufferCreate(&fb, nwindowGetDefault(), 1280, 720, PIXEL_FORMAT_RGBA_8888, 2))) {
 		consoleInit(NULL);
@@ -4624,54 +4749,176 @@ static int menu(PadState *pad)
 	}
 	framebufferMakeLinear(&fb);
 	hidInitializeTouchScreen();
+	m.button = 1;
 	while (choice < 0 && appletMainLoop()) {
 		HidTouchScreenState touch = { 0 };
-		u64 down;
+		u64 now = armGetSystemTick(), down, up;
+		int act = -1;   /* a tile touched or chosen with A: opened, or the + adds */
+		int finger;
 
-		if (drawn != lit * 2 + pressed) {
-			u32 stride;
-			u32 *pixels = framebufferBegin(&fb, &stride);
+		m.count = 0;
+		for (int i = 0; i < command_count; i++) {
+			/* "[label] command" shows as its label. */
+			char *end = commands[i][0] == '[' ? strchr(commands[i], ']') : NULL;
 
-			menu_draw(pixels, stride / sizeof(u32), 1280, 720, default_font_bin, labels, lengths,
-				  command_count, lit, pressed);
-			framebufferEnd(&fb);
-			drawn = lit * 2 + pressed;
+			labels[m.count] = commands[i] + (end ? 1 : 0);
+			lengths[m.count++] = end ? (int)(end - commands[i] - 1) : (int)strcspn(commands[i], " ");
 		}
-		/* A finger on a tile lights it, and runs it when it leaves the
-		 * screen there. A finger already there when the menu came does
-		 * nothing. */
-		if (hidGetTouchScreenStates(&touch, 1) && touch.count) {
-			int at = menu_tile_at(1280, 720, command_count, touch.touches[0].x, touch.touches[0].y);
+		for (int i = 0; i < app_count; i++) {
+			labels[m.count] = apps[i].name;
+			lengths[m.count++] = strlen(apps[i].name);
+		}
+		m.plus = app_template[0] && app_count < MAX_APPS ? m.count++ : -1;
+		if (m.lit >= m.count)
+			m.lit = m.count - 1;
+		m.removing = removing >= 0 ? apps[removing].name : NULL;
+		m.removing_length = removing >= 0 ? (int)strlen(apps[removing].name) : 0;
+		m.hint = removing >= 0 ? "A: choose    B: keep" :
+			 m.lit == m.plus ? "A: add an app    +: quit" :
+			 m.lit >= command_count ? "A: open   Hold A: remove   +: quit" :
+			 "A: open    D-pad: choose    +: quit";
+		m.scroll = menu_scroll(1280, 720, &m, show_lit);
+		show_lit = 0;
+		{
+			int now_drawn[6] = { m.lit, m.pressed, m.scroll, m.count, removing, m.button };
 
-			if (!touching && at >= 0) {
-				lit = held = at;
-				pressed = 1;
-			} else if (held >= 0 && at != held) {
-				pressed = 0;
-			} else if (held >= 0) {
-				pressed = 1;
+			if (memcmp(drawn, now_drawn, sizeof(drawn))) {
+				u32 stride;
+				u32 *pixels = framebufferBegin(&fb, &stride);
+
+				menu_draw(pixels, stride / sizeof(u32), 1280, 720, default_font_bin, &m);
+				framebufferEnd(&fb);
+				memcpy(drawn, now_drawn, sizeof(drawn));
 			}
-			touching = 1;
-		} else {
-			if (held >= 0 && pressed)
-				choice = held;
-			touching = pressed = 0;
-			held = -1;
 		}
 		padUpdate(pad);
 		down = padGetButtonsDown(pad);
-		if (down & HidNpadButton_A)
-			choice = lit;
+		up = padGetButtonsUp(pad);
 		if (down & HidNpadButton_Plus)
 			break;
-		if (down & HidNpadButton_AnyRight)
-			lit = menu_move(command_count, lit, 1, 0);
-		if (down & HidNpadButton_AnyLeft)
-			lit = menu_move(command_count, lit, -1, 0);
-		if (down & HidNpadButton_AnyDown)
-			lit = menu_move(command_count, lit, 0, 1);
-		if (down & HidNpadButton_AnyUp)
-			lit = menu_move(command_count, lit, 0, -1);
+		finger = hidGetTouchScreenStates(&touch, 1) && touch.count;
+		if (finger) {
+			last_x = touch.touches[0].x;
+			last_y = touch.touches[0].y;
+		}
+
+		if (removing >= 0) {
+			/* The question: Remove or Keep, with the d-pad and A, B, or
+			 * a finger let go on the button it came down on. */
+			int answer = -1;
+
+			if (finger && !touching && !ignored)
+				held = menu_button_at(1280, 720, last_x, last_y);
+			else if (!finger && touching && held >= 0 && menu_button_at(1280, 720, last_x, last_y) == held)
+				answer = held;
+			if (!finger)
+				ignored = 0, held = -1;
+			touching = finger;
+			if (down & (HidNpadButton_AnyLeft | HidNpadButton_AnyRight))
+				m.button = !m.button;
+			if (down & HidNpadButton_A)
+				answer = m.button;
+			if (down & HidNpadButton_B)
+				answer = 1;
+			if (answer == 0)
+				remove_app(removing);
+			if (answer >= 0) {
+				removing = -1;
+				m.button = 1;
+				a_tile = -1;
+			}
+			svcSleepThread(16666666ULL);
+			continue;
+		}
+
+		/* A finger on a tile lights it, and opens it when it leaves the
+		 * screen there; one that moves scrolls the tiles. */
+		if (finger && ignored) {
+			/* Not ours. */
+		} else if (finger && !touching) {
+			held = menu_tile_at(1280, 720, &m, last_x, last_y);
+			from_x = last_x;
+			from_y = last_y;
+			from_scroll = m.scroll;
+			touch_since = now;
+			dragging = 0;
+			if (held >= 0) {
+				m.lit = held;
+				m.pressed = 1;
+			}
+		} else if (finger) {
+			if (!dragging && (abs(last_x - from_x) > DRAG_PIXELS || abs(last_y - from_y) > DRAG_PIXELS)) {
+				dragging = 1;
+				held = -1;
+				m.pressed = 0;
+			}
+			if (dragging) {
+				m.scroll = from_scroll - (last_y - from_y);
+				m.scroll = menu_scroll(1280, 720, &m, 0);
+			} else if (held >= 0) {
+				m.pressed = menu_tile_at(1280, 720, &m, last_x, last_y) == held;
+				if (m.pressed && held >= command_count && held != m.plus &&
+				    armTicksToNs(now - touch_since) >= LONG_PRESS_NS) {
+					removing = held - command_count;
+					held = -1;
+					m.pressed = 0;
+				}
+			}
+		} else {
+			if (held >= 0 && m.pressed)
+				act = held;
+			held = -1;
+			m.pressed = 0;
+			ignored = 0;
+		}
+		touching = finger;
+
+		/* A opens the tile when let go; held on an app, it asks
+		 * whether to remove it. */
+		if (down & HidNpadButton_A) {
+			a_tile = m.lit;
+			a_since = now;
+			m.pressed = 1;
+		}
+		if (a_tile >= 0 && a_tile >= command_count && a_tile != m.plus &&
+		    armTicksToNs(now - a_since) >= LONG_PRESS_NS) {
+			removing = a_tile - command_count;
+			a_tile = -1;
+			m.pressed = 0;
+		}
+		if (up & HidNpadButton_A) {
+			if (a_tile >= 0)
+				act = a_tile;
+			a_tile = -1;
+			m.pressed = 0;
+		}
+		if (a_tile < 0) {
+			int moved = m.lit;
+
+			if (down & HidNpadButton_AnyRight)
+				m.lit = menu_move(m.count, m.lit, 1, 0);
+			if (down & HidNpadButton_AnyLeft)
+				m.lit = menu_move(m.count, m.lit, -1, 0);
+			if (down & HidNpadButton_AnyDown)
+				m.lit = menu_move(m.count, m.lit, 0, 1);
+			if (down & HidNpadButton_AnyUp)
+				m.lit = menu_move(m.count, m.lit, 0, -1);
+			show_lit = m.lit != moved;
+		}
+
+		if (act >= 0 && act == m.plus) {
+			/* The keyboard is an applet over us; what was pressed
+			 * on it is not the menu's. */
+			if (add_app())
+				m.lit = command_count + app_count - 1;
+			padUpdate(pad);
+			ignored = 1;
+			a_tile = -1;
+			memset(drawn, -1, sizeof(drawn));
+			show_lit = 1;
+		} else if (act >= 0) {
+			choice = act;
+		}
 		svcSleepThread(16666666ULL);
 	}
 	framebufferClose(&fb);
@@ -5439,14 +5686,24 @@ int main(int argc, char **argv)
 	}
 	mkdir(GX_DIR, 0777);
 	read_commands();
+	read_apps();
 	/* The first command runs straight away; the others are a menu, shown
-	 * when L or R is held as the program starts, or always with "#menu". */
+	 * when L or R is held as the program starts, or always with "#menu".
+	 * With an app template there is always something more: its + tile. */
 	padUpdate(&pad);
-	choice = command_count > 1 && (always_menu ||
+	choice = (command_count > 1 || app_template[0]) && (always_menu ||
 		 padGetButtons(&pad) & (HidNpadButton_L | HidNpadButton_R)) ? menu(&pad) : 0;
 	if (choice < 0) {
 		consoleExit(NULL);
 		svcExitProcess();   /* see __libnx_initheap() */
+	}
+	/* An app is its template with the address, in the last command. */
+	int entry = choice, entries = command_count + app_count;
+
+	if (choice >= command_count) {
+		snprintf(commands[MAX_COMMANDS], COMMAND_SIZE, "[%s] %s --app=%s", apps[choice - command_count].name,
+			 app_template, apps[choice - command_count].address);
+		choice = MAX_COMMANDS;
 	}
 	consoleClear();
 	/* The last run's log stays, as chromium-nx-prev.log: run 97 started the
@@ -5457,10 +5714,12 @@ int main(int argc, char **argv)
 	if (commands_cut)
 		host_log("gx: %d lines of programs.txt are longer than %d characters, and were left out\n",
 			 commands_cut, COMMAND_SIZE - 2);
+	if (apps_unsaved)
+		host_log("gx: the apps could not be written to %s\n", APPS_FILE);
 	{
 		const char *end = commands[choice][0] == '[' ? strchr(commands[choice], ']') : NULL;
 
-		host_log("gx: the menu's entry %d of %d runs: %.*s\n", choice + 1, command_count,
+		host_log("gx: the menu's entry %d of %d runs: %.*s\n", entry + 1, entries,
 			 end ? (int)(end - commands[choice] - 1) : 60, commands[choice] + (end ? 1 : 0));
 	}
 	set_clocks();
