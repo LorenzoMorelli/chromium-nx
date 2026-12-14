@@ -36,10 +36,16 @@ CHROMIUM=/usr/lib/chromium/chromium-headless-shell
 # made ahead in the page's one process (the address bar's list as a web
 # page, the history's side panel): 15 s of the start on the bench, and at
 # closing they were still there ('CHECK(frame_nodes_.empty())').
+# navigator.webdriver false, though gx's pipe is a debugger's: with it true,
+# Google answered with its captcha (on the bench, 14 December 2026) and
+# YouTube takes the browser for a robot and stops its videos. One renderer
+# for every site (no site isolation): in a single process Chromium stops
+# when a site wants a renderer of its own, which a download from "Save link
+# as" did (both from shodowlo/chromium-nx).
 FULL_FLAGS="--no-sandbox --single-process --no-zygote --ozone-platform=wayland --user-data-dir=/root/profile \
 --no-first-run --no-default-browser-check --disable-breakpad --disable-crashpad-for-testing --test-type \
 --password-store=basic --disable-background-networking --disable-component-update \
---disk-cache-size=33554432 --media-cache-size=33554432 --disable-quic --hide-crash-restore-bubble --enable-spatial-navigation --remote-debugging-pipe --disable-features=MediaRouter,OmniboxOnDeviceHeadProviderNonIncognito,OmniboxOnDeviceHeadProviderIncognito,PreloadTopChromeWebUI,WebUIOmniboxAimPopup,WebUIOmniboxPopup,WebUIOmniboxFullPopup,JourneysSidePanel --disable-kill-after-bad-ipc --disk-cache-dir=/run/sd/cache"
+--disk-cache-size=33554432 --media-cache-size=33554432 --disable-quic --hide-crash-restore-bubble --enable-spatial-navigation --remote-debugging-pipe --disable-blink-features=AutomationControlled --disable-site-isolation-trials --disable-features=MediaRouter,OmniboxOnDeviceHeadProviderNonIncognito,OmniboxOnDeviceHeadProviderIncognito,PreloadTopChromeWebUI,WebUIOmniboxAimPopup,WebUIOmniboxPopup,WebUIOmniboxFullPopup,JourneysSidePanel --disable-kill-after-bad-ipc --disk-cache-dir=/run/sd/cache"
 # Where its address bar is, for gx (-A): a touch there brings the keyboard.
 # Not to its right end: the bar gets shorter when the extensions' and the
 # downloads' buttons appear beside it, and a touch on those is theirs.
@@ -114,6 +120,12 @@ GX_THUNK(gx_audio_drop) GX_THUNK(gx_audio_close)' | tr ' ' '\n' >"$A/host.list"
 	cp -rL /usr/share/fonts/truetype "$ROOT/usr/share/fonts/" || exit 1
 	cp -rL /etc/fonts "$ROOT/etc/" || exit 1
 	cp -L /etc/ssl/certs/ca-certificates.crt "$ROOT/etc/ssl/certs/" || exit 1
+	# The time zones' rules (Debian's tzdata), for the TZ gx gives the
+	# browser (the console's zone: console_time_zone() in host_nx.c); not
+	# right/, the same zones with leap seconds, which nothing here asks for.
+	rm -rf "$ROOT/usr/share/zoneinfo"
+	cp -a /usr/share/zoneinfo "$ROOT/usr/share/" || exit 1
+	rm -rf "$ROOT/usr/share/zoneinfo/right"
 	echo "root:x:0:0:root:/root:/bin/sh" >"$ROOT/etc/passwd"
 	echo "root:x:0:" >"$ROOT/etc/group"
 	echo "127.0.0.1 localhost" >"$ROOT/etc/hosts"

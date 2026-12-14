@@ -643,6 +643,14 @@ static lkl_thread_t nx_thread_create(void (*f)(void *), void *arg)
 		return 0;
 	rc = threadCreate(t, f, arg, NULL, NX_THREAD_STACK, NX_THREAD_PRIO,
 			  NX_THREAD_CORE);
+	/* gx: the process's threads may all be taken (a browser of many
+	 * tabs): a kernel thread is waited for, up to 10 s, as the guest's
+	 * are (host_nx.c, start_thread()). */
+	for (int tries = 0; rc == 0x10801 /* LimitReached */ && tries < 100; tries++) {
+		svcSleepThread(100000000ULL);
+		rc = threadCreate(t, f, arg, NULL, NX_THREAD_STACK, NX_THREAD_PRIO,
+				  NX_THREAD_CORE);
+	}
 	if (R_FAILED(rc)) {
 		free(t);
 		return 0;

@@ -17,6 +17,7 @@
  *   directory GX_FRAMES as JPEG files, and the user is the script GX_INPUT.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -665,11 +666,13 @@ static unsigned gl_get_config_attrib(void *dpy, void *config, int32_t attribute,
 
 static void save_frame(const char *path, void *dpy, void *surface);
 
-/* The screen, for glwin.c: an off-screen buffer of its size. */
+/* The screen, for glwin.c: an off-screen buffer of its size, wl_scale times
+ * the console's with GX_TV=1 (a console in its dock). */
 static void *gl_screen(void *dpy, void *config)
 {
-	static const int32_t screen[] = {
-		EGL_WIDTH, SCREEN_WIDTH, EGL_HEIGHT, SCREEN_HEIGHT, EGL_NONE,
+	const int32_t screen[] = {
+		EGL_WIDTH, (int32_t)(SCREEN_WIDTH * wl_scale + 0.5f),
+		EGL_HEIGHT, (int32_t)(SCREEN_HEIGHT * wl_scale + 0.5f), EGL_NONE,
 	};
 	void *(*create)(void *, void *, const int32_t *) = gl_real("eglCreatePbufferSurface");
 
@@ -1561,6 +1564,35 @@ static void *report_memory(void *arg)
 	return NULL;
 }
 
+/*
+ * The PC's time zone ("TZ=Europe/Rome"): TZ if it names a zone, or where
+ * /etc/localtime points. 0 without one: the guest is in UTC then.
+ */
+static int host_time_zone(char *tz, size_t size)
+{
+	char link[256] = "";
+	const char *name = getenv("TZ"), *zone;
+
+	if (name && *name == ':')
+		name++;
+	if (!name || !*name) {
+		ssize_t n = readlink("/etc/localtime", link, sizeof(link) - 1);
+
+		if (n <= 0)
+			return 0;
+		link[n] = 0;
+		zone = strstr(link, "zoneinfo/");
+		if (!zone)
+			return 0;
+		name = zone + 9;
+	}
+	for (const char *c = name; *c; c++)
+		if (!isalnum((unsigned char)*c) && !strchr("/_+-", *c))
+			return 0;
+	snprintf(tz, size, "TZ=%s", name);
+	return 1;
+}
+
 int main(int argc, char **argv)
 {
 	static char *guest_env[32] = {
@@ -1608,6 +1640,17 @@ int main(int argc, char **argv)
 	if (argc < arg + 2 || argv[arg][0] == '-') {
 		fprintf(stderr, "usage: gx [-t] [-n] [-b] [-o <guest file>=<host file>] <sysroot> <program> [args...]\n");
 		return 2;
+	}
+	/* The PC's time zone, as the console's is given (console_time_zone()
+	 * in host_nx.c), unless -e gave one. */
+	{
+		static char tz[96];
+		int given = 0;
+
+		for (int i = 0; i < env_count; i++)
+			given |= !strncmp(guest_env[i], "TZ=", 3);
+		if (!given && env_count < 31 && host_time_zone(tz, sizeof(tz)))
+			guest_env[env_count++] = tz;
 	}
 
 	if (stat(argv[arg], &root)) {
@@ -1733,6 +1776,9 @@ int main(int argc, char **argv)
 		fprintf(stderr, "gx: cannot set up the pipe to Chromium\n");
 		return 1;
 	}
+	/* GX_TV=1: as a console in its dock, 1920 x 1080 (wl.h). */
+	if (wayland && getenv("GX_TV"))
+		wl_set_screen(1920, 1080);
 	if (wayland && wl_start()) {
 		fprintf(stderr, "gx: cannot open the Wayland display\n");
 		return 1;

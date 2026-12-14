@@ -28,6 +28,11 @@ enum {
 	CDP_POINTER,      /* x, y: the mouse pointer moved there */
 	CDP_CLICK,        /* x, y: the mouse's left button, where the pointer is */
 	CDP_RIGHT_CLICK,  /* x, y: its right button */
+	CDP_KEY_DOWN,     /* x: a key held, by its Linux number (a USB keyboard) */
+	CDP_KEY_UP,       /* x: a key let go */
+	CDP_BUTTON,       /* x: a mouse button (Linux's BTN_*), y: 1 pressed, 0 let go */
+	CDP_MOTION,       /* x, y: how far the mouse moves, in the window's units */
+	CDP_CONTROL_KEY,  /* x: a key pressed with Control held (Ctrl+C, Ctrl+V), with a window */
 };
 
 struct cdp_input {
@@ -64,12 +69,22 @@ int cdp_page(int what);
  * pointer drawn over them, or no more (0); returns 0 if there is no one to
  * tell. */
 int cdp_pointer(int frames);
+/* The same while the host's overlay is open (overlay.c): it is drawn over
+ * the page's pictures, so the page is made to show one at every frame. */
+void cdp_repaint(int on);
+/* A page asked for a file (<input type=file>): 1 once for each time. The
+ * file chosen, as the guest has it, is given with cdp_file_chosen(). */
+int cdp_file_wanted(void);
+void cdp_file_chosen(const char *guest_path);
 
 /* Pictures shown during the last whole second, for a host that wants to
  * display it. */
 extern int cdp_frames_per_second;
 /* -P: Netflix's previews are not played (the injected script). */
 extern int cdp_no_previews;
+/* Experiments (gx's -Xs, -Xa, -Xe): no script given to pages, no page
+ * attached at all, the pages' errors logged. */
+extern int cdp_test_no_script, cdp_test_no_attach, cdp_test_errors;
 /* The browser's --app=<address>, if it has one: what a window opened again
  * shows (cdp_app_url), and the session ending, when none is to be. */
 extern const char *cdp_app_url;

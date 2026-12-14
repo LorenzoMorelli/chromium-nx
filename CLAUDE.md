@@ -19,7 +19,7 @@ English is the project's language: code, comments, log messages, commit messages
 
 ## How it is built
 
-- `gx/gelf.c` loads the guest's ELFs and finds the svcs in their code; `gx/gsys.c` the system calls (most go to LKL, some gx does itself: futex, mmap, priorities, sysinfo...); `gx/gmem.c` the guest's memory (a 512 GB arena, W^X for the JIT, the pool); `gx/host_nx.c` and `nro/source/nx_host.c` the Horizon side; `gx/host_posix.c` the PC side; `gx/wl.c` the Wayland compositor; `gx/glwin.c` EGL/GL; `gx/video.c` + `gx/guest/` the host's H.264 decoder; `gx/nat.c` the network; `gx/gfuse.c` the SD card's folders in the guest; `gx/readahead.c` reading the system image ahead; `gx/cdp.c` DevTools.
+- `gx/gelf.c` loads the guest's ELFs and finds the svcs in their code; `gx/gsys.c` the system calls (most go to LKL, some gx does itself: futex, mmap, priorities, sysinfo...); `gx/gmem.c` the guest's memory (a 512 GB arena, W^X for the JIT, the pool); `gx/host_nx.c` and `nro/source/nx_host.c` the Horizon side; `gx/host_posix.c` the PC side; `gx/wl.c` the Wayland compositor; `gx/glwin.c` EGL/GL; `gx/video.c` + `gx/guest/` the host's H.264 decoder; `gx/nat.c` the network; `gx/gfuse.c` the SD card's folders in the guest; `gx/readahead.c` reading the system image ahead; `gx/cdp.c` DevTools; `gx/overlay.c` the + panel and the file picker (FreeType, the console's font); `gx/keys.h` the keyboard and mouse mode's bindings; `gx/nx/menu.c` the menu of tiles and `gx/nx/update.c` the updates from the fork's releases.
 - On the SD card (`sdmc:/switch/chromium-nx/`): `chromium-nx.nro`, `chromium-full.sqfs` (the system, zstd squashfs), `profile.ext4` (a 256 MB profile, kept in memory and written behind), `programs.txt` (the menu: one entry per line, gx's options before the program; `#app` the entry of the apps added from the menu), `apps.txt` (those apps, written by gx), `downloads/`, `extensions/`, `cache/`, `tmp/` (on the card, through gfuse).
 - Thread priorities, chosen after many runs: audio 0x2D, the drawing chain and the I/O threads 0x3A, the page and the workers 0x3B in time slices, whoever holds LKL's processor 0x2C. Read `docs/lessons.md` before touching them.
 
@@ -38,6 +38,7 @@ docker exec lkl-gx-nx bash -c "JOBS=4 nice -n 15 bash /project/gx/build-nx.sh"  
 docker exec lkl-gx-nx bash -c "JOBS=4 nice -n 15 bash /project/gx/build-mesosphere.sh [VERSION | PACKAGE3]"  # package3 -> gx/dist-nx/atmosphere
 ```
 
+- Releases: `python3 scripts/release.py [--dry-run]` publishes `gx/dist-nx` with `gh` to `LorenzoMorelli/chromium-nx` as `v<GX_VERSION>` (`gx/version.h`), with the `manifest.txt` the menu's updates read (`gx/nx/update.c`).
 - Pinned versions: Debian snapshot `20261011T000000Z` = Chromium 154.0.8037.92, LKL `6bce814` (Linux 6.12), `devkitpro/devkita64:20260219`.
 - Patches to LKL: `lkl-threads.patch` and `lkl-disk-segments.patch` in both kernels; `lkl-cpu-priority.patch` (hook in `nx_host.c`) only in the Switch's, so that part can only be tested on the console.
 - Symbols for crashes: `gx.elf` in the NX container (`/work/gx-nx/`), `addr2line`/`nm` in `/opt/devkitpro/devkitA64/bin`; the offsets in reports are relative to the image.
@@ -49,7 +50,7 @@ Chromium under qemu-user with the real gx and LKL: `build-chromium.sh full URL [
 
 ## Switch and Atmosphère
 
-- OLED with a modchip, firmware 23.0.1, **Atmosphère 1.12.1**, started from Sphaira (39-bit address space, 4 cores).
+- OLED with a modchip, **Atmosphère 1.12.3** (since December 2026; 1.12.1 on firmware 23.0.1 before), started from Sphaira (39-bit address space, 4 cores).
 - Widevine needs the **Mesosphere patch** `gx/nx/mesosphere-invalid-svc-regs.patch`: Horizon zeroes x8-x17 on an invalid svc. Without the patch Widevine falls at its first svc: `fault, exception 0x101` on `Chrome_InProcUt`, offset `0x4b65d4`, `far` = `x17` = the fd just opened (run 149). Every Atmosphère update removes it.
 - Redoing it: `gx/build-mesosphere.sh` with the Atmosphère the console runs, as a version (`1.12.1`, the default; the system settings show it as "AMS 1.12.1") or as the official package3 copied from the SD card (its version is read from the header: 0x38 release, bytes 3.2.1; 0x34 the firmware it supports up to). It downloads the official release and the sources of the same tag into `/work`, applies the patch, builds Mesosphere and with `gx/nx/splice-mesosphere.py` replaces only 0x56000-0x100000 of the official package3; the output is `gx/dist-nx/atmosphere/package3` (for 1.12.1, byte for byte the one tested on 21 October). The patch applies as it is to 1.11.0-1.12.1. **Never Atmosphère's binaries or sources in the repository**: only the patch and the scripts.
 
@@ -57,4 +58,4 @@ Chromium under qemu-user with the real gx and LKL: `build-chromium.sh full URL [
 
 - **Plan**: [`docs/plan.md`](docs/plan.md), numbered; update it when an item is closed or a new one appears.
 - **Lessons**: [`docs/lessons.md`](docs/lessons.md): measurements, choices, things tried and dropped (not to be redone), crash classes already seen, tools. Read it before proposing an approach.
-- **Now** (the patch on Atmosphère 1.12.1 works: Netflix with DRM tested on 21 October), in order: the bench measurement of item 6 (DevTools), then YouTube's error at 60 s. Netflix is no longer an entry of its own: apps are added from the menu (plan item A3, version 0.2.0).
+- **Now** (14 December 2026): the console runs Atmosphère 1.12.3, so the Mesosphere patch is to be put on it again (`build-mesosphere.sh 1.12.3`). Then the ports from shodowlo/chromium-nx on the console (plan, "From shodowlo/chromium-nx": 1080p in the dock, the + overlay, portrait, the pad's modes, the file picker, the USB keyboard, the updates), and YouTube's stop at 60 s (item 1: not the time zone any more, now fixed, but YouTube's attestation, BotGuard, which never loads its second script under Chromium for arm64, gx or not). Netflix is no longer an entry of its own: apps are added from the menu (plan item A3).

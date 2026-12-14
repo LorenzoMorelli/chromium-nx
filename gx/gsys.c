@@ -600,6 +600,16 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 	case 214: return gmem_brk(f->x[0]);
 	case 216: return -GX_ENOMEM;       /* mremap: glibc falls back to malloc+copy */
 	case 233: return gmem_madvise(f->x[0], f->x[1], (int)f->x[2], f);
+	case 232:
+		/* mincore: which pages are in memory, for Chromium's measures of
+		 * itself (CountResidentBytes), which logged an error at each one
+		 * without it: 119 lines on the card while a video played (14
+		 * December 2026). gx never puts a page out of memory, so as far
+		 * as it knows every one is in. */
+		if (f->x[0] & 4095)
+			return -GX_EINVAL;
+		memset((void *)f->x[2], 1, (f->x[1] + 4095) >> 12);
+		return 0;
 
 	case GX_SYS_HOST_SYMBOL: {
 		void *fn = host_symbol((const char *)f->x[0]);

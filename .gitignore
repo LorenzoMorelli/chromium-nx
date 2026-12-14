@@ -29,3 +29,4 @@ nro/busybox-sd
 gx/dist-nx/
 gx/dist-hbl/
 *.core
+gx/dist-release/

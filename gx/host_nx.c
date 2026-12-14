@@ -13,7 +13,8 @@
  *                          (cdp.c; the keys are at host_input()), -w is a
  *                          Wayland display for one with a window (wl.c), -P
  *                          keeps a site's previews from playing (cdp.c), -Z125
- *                          zooms the site of --app= to 125% (cdp.c), @<image>
+ *                          zooms the site of --app= to 125% (cdp.c), -l keeps
+ *                          720p on a TV (1080p otherwise, wl.h), @<image>
  *                          takes an ext4 image of sdmc:/gx as the root instead
  *                          of the sysroot, ><file> copies a guest file to
  *                          sdmc:/gx when the guest exits. A line "#app
@@ -39,8 +40,10 @@
  *     which keeps its contents but leaves a short window without the page.
  */
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <malloc.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,10 +63,13 @@
 #include "nat.h"
 #include "cdp.h"
 #include "wl.h"
+#include "overlay.h"
+#include "keys.h"
 #include "glwin.h"
 #include "video.h"
 #include "gfuse.h"
 #include "nx/menu.h"
+#include "nx/update.h"
 
 /* Where everything is on the SD card: the root image next to the program, the
  * log, and programs.txt if there is to be a menu. */
@@ -1956,6 +1962,20 @@ static int start_thread(void (*fn)(void *), void *arg, size_t stack)
 	s->fn = fn;
 	s->arg = arg;
 	rc = threadCreate(&s->thread, thread_start, s, NULL, stack, GUEST_PRIO, core);
+	/* Horizon has a fixed number of threads for the whole process, and a
+	 * browser of a few tabs with a site's workers can go past them:
+	 * refused, its pthread_create() failed and it ended. Its pools give
+	 * back the threads they no longer use: one of them is waited for, up
+	 * to 10 s (from shodowlo/chromium-nx). */
+	for (int tries = 0; rc == 0x10801 /* the kernel's LimitReached */ && tries < 100; tries++) {
+		if (!tries)
+			host_log("gx: no thread left (%d of them): waiting for one\n", count_threads());
+		svcSleepThread(100000000ULL);
+		bury_threads();
+		rc = threadCreate(&s->thread, thread_start, s, NULL, stack, GUEST_PRIO, core);
+		if (R_SUCCEEDED(rc))
+			host_log("gx: a thread was free after %d ms\n", (tries + 1) * 100);
+	}
 	if (R_SUCCEEDED(rc)) {
 		/* It starts on its core but may run on any of the three: a thread
 		 * tied to one core waits for the others tied to it, a time slice
@@ -2161,8 +2181,36 @@ static void *gl_raw(const char *name)
 /* The screen, for glwin.c, which the console gives up. */
 static void *gl_screen(void *dpy, void *config)
 {
+	NWindow *win = nwindowGetDefault();
+	/* In pixels: on a TV, 1.5 of them to the window's every unit (wl.h). */
+	u32 w = (u32)(wl_width * wl_scale + 0.5f), h = (u32)(wl_height * wl_scale + 0.5f);
+
 	console_off();
-	window_surface = eglCreateWindowSurface(dpy, config, nwindowGetDefault(), NULL);
+	/* Portrait: the window's pictures are as tall as the screen is wide.
+	 * The screen is a square as long as that, so that they fit, and the
+	 * console shows its top, as wide as the screen, where glwin.c lays the
+	 * picture turned a quarter to the left (its top on the left of the
+	 * screen). The console's own turning is not used: a TV shows nothing
+	 * of a picture taller than itself. See host_input() for the touch
+	 * screen. From shodowlo/chromium-nx. */
+	nwindowReleaseBuffers(win);
+	nwindowSetTransform(win, 0);
+	if (wl_height > wl_width) {
+		nwindowSetDimensions(win, h, h);
+		nwindowSetCrop(win, 0, 0, h, w);
+	} else {
+		nwindowSetDimensions(win, w, h);
+		nwindowSetCrop(win, 0, 0, w, h);
+	}
+	window_surface = eglCreateWindowSurface(dpy, config, win, NULL);
+	/* Refused while the window's buffers are not all back from the old
+	 * screen (the dock): a moment, and again. */
+	for (int tries = 0; window_surface == EGL_NO_SURFACE && tries < 20; tries++) {
+		host_log("gx: gl: the screen is refused (%#x), again in 50 ms\n", eglGetError());
+		svcSleepThread(50000000ULL);
+		nwindowReleaseBuffers(win);
+		window_surface = eglCreateWindowSurface(dpy, config, win, NULL);
+	}
 	if (window_surface == EGL_NO_SURFACE)
 		host_log("gx: gl: no window surface (%#x)\n", eglGetError());
 	else
@@ -2199,7 +2247,7 @@ static void gl_presented(void *dpy, void *screen)
 	gl_swaps++;
 }
 
-static const struct glwin_host gl_host = { gl_raw, gl_screen, gl_presented };
+static const struct glwin_host gl_host = { gl_raw, gl_screen, gl_presented, overlay_picture };
 
 /* The guest's windows are glwin.c's: it puts them together on the screen. */
 static EGLSurface gl_create_window_surface(EGLDisplay dpy, EGLConfig config, void *window,
@@ -4129,6 +4177,23 @@ static int ask_text(const char *guide, const char *initial, char *out, size_t ro
 }
 
 static int wayland;   /* -w: the program wants a Wayland display (wl.c) */
+static int stay_720p; /* -l: not 1080p on a TV (faster) */
+
+/* 1920 x 1080 in the dock, 1280 x 720 out of it: said to wl.c when it
+ * changes, which has Chromium draw at 1.5 times (wp_fractional_scale_v1) so
+ * that pages are laid out as on the console's own screen, only sharper.
+ * From shodowlo/chromium-nx. */
+static void tv_screen(void)
+{
+	static int was = -1;
+	int docked = appletGetOperationMode() == AppletOperationMode_Console;
+
+	if (docked == was)
+		return;
+	was = docked;
+	wl_set_screen(docked ? 1920 : 1280, docked ? 1080 : 720);
+	host_log("gx: %s: %s\n", docked ? "on a TV" : "handheld", docked ? "1920 x 1080" : "1280 x 720");
+}
 
 int host_ask_text(char *text, size_t room)
 {
@@ -4148,10 +4213,532 @@ static int pointer_step(int stick)
 	return stick < 0 ? -step : step;
 }
 
+/*
+ * A keyboard on the console (USB): its keys go to the window as they are, by
+ * their Linux numbers, the modifiers with them (wl.c tells the client which
+ * are held). HID usage to Linux key: the table of Linux's hid-input.c, up to
+ * the keypad, then the modifiers. From shodowlo/chromium-nx.
+ */
+static const unsigned char hid_keys[0x70] = {
+	  0,  0,  0,  0, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38,
+	 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,  2,  3,
+	  4,  5,  6,  7,  8,  9, 10, 11, 28,  1, 14, 15, 57, 12, 13, 26,
+	 27, 43, 43, 39, 40, 41, 51, 52, 53, 58, 59, 60, 61, 62, 63, 64,
+	 65, 66, 67, 68, 87, 88, 99, 70,119,110,102,104,111,107,109,106,
+	105,108,103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71,
+	 72, 73, 82, 83, 86,127,116,117,183,184,185,186,187,188,189,190,
+};
+static const unsigned char hid_modifier_keys[8] = { 29, 42, 56, 125, 97, 54, 100, 126 };
+
+/* What the user did that is more than one event (a USB keyboard's keys, the
+ * keyboard and mouse mode's), waiting for host_input() to hand it out one
+ * at a time. */
+#define QUEUED 64
+static struct {
+	int type, x, y;
+} queued[QUEUED];
+static int queue_head, queue_count;
+
+static void push(int type, int x, int y)
+{
+	if (queue_count == QUEUED)
+		return;
+	queued[(queue_head + queue_count) % QUEUED].type = type;
+	queued[(queue_head + queue_count) % QUEUED].x = x;
+	queued[(queue_head + queue_count) % QUEUED].y = y;
+	queue_count++;
+}
+
+static void keyboard_poll(void)
+{
+	static u64 was[4];
+	static int ready;
+	HidKeyboardState state;
+	u64 keys[4];
+
+	if (!ready) {
+		hidInitializeKeyboard();
+		ready = 1;
+	}
+	if (!hidGetKeyboardStates(&state, 1))
+		return;
+	memcpy(keys, state.keys, sizeof(keys));
+	/* The modifiers held, also when only said apart from the keys. */
+	if (state.modifiers & HidKeyboardModifier_Control)
+		keys[3] |= 1ULL << (0xe0 - 0xc0);
+	if (state.modifiers & HidKeyboardModifier_Shift)
+		keys[3] |= 1ULL << (0xe1 - 0xc0);
+	if (state.modifiers & HidKeyboardModifier_LeftAlt)
+		keys[3] |= 1ULL << (0xe2 - 0xc0);
+	if (state.modifiers & HidKeyboardModifier_Gui)
+		keys[3] |= 1ULL << (0xe3 - 0xc0);
+	if (state.modifiers & HidKeyboardModifier_RightAlt)
+		keys[3] |= 1ULL << (0xe6 - 0xc0);
+	/* Modifiers down first and up last, so that they are held around the
+	 * keys that came with them. */
+	for (int pass = 0; pass < 3; pass++)
+		for (int usage = 4; usage < 256; usage++) {
+			int modifier = usage >= 0xe0 && usage <= 0xe7;
+			int now = (int)(keys[usage / 64] >> (usage % 64)) & 1;
+			int before = (int)(was[usage / 64] >> (usage % 64)) & 1;
+			int key = modifier ? hid_modifier_keys[usage - 0xe0] : usage < 0x70 ? hid_keys[usage] : 0;
+			/* 0: modifiers down, 1: the other keys, 2: modifiers up */
+			int its_pass = !modifier ? 1 : now ? 0 : 2;
+
+			if (now == before || !key || pass != its_pass)
+				continue;
+			push(now ? CDP_KEY_DOWN : CDP_KEY_UP, key, 0);
+		}
+	memcpy(was, keys, sizeof(was));
+}
+
+/*
+ * The keyboard and mouse mode (chosen in the overlay): the pad is a keyboard
+ * and a mouse, for games made for them. What each input gives (keys.h) is
+ * -K<key>,<key>,... in programs.txt, in the order of keys.h. From
+ * shodowlo/chromium-nx.
+ */
+static const u64 game_buttons[GX_INPUTS] = {
+	HidNpadButton_StickLUp, HidNpadButton_StickLDown, HidNpadButton_StickLLeft, HidNpadButton_StickLRight,
+	HidNpadButton_A, HidNpadButton_B, HidNpadButton_X, HidNpadButton_Y,
+	HidNpadButton_L, HidNpadButton_R, HidNpadButton_ZL, HidNpadButton_ZR,
+	HidNpadButton_Up, HidNpadButton_Down, HidNpadButton_Left, HidNpadButton_Right,
+	HidNpadButton_Minus, HidNpadButton_StickL, HidNpadButton_StickR,
+};
+static int game_bindings[GX_INPUTS];
+static u64 game_held;
+
+static void game_bindings_parse(const char *list)
+{
+	for (int i = 0; i < GX_INPUTS; i++)
+		game_bindings[i] = gx_inputs[i].default_key;
+	for (int i = 0; list && *list && i < GX_INPUTS; i++) {
+		char *end;
+		long key = strtol(list, &end, 0);
+
+		if (end == list)
+			break;
+		game_bindings[i] = (int)key;
+		list = *end == ',' ? end + 1 : end;
+	}
+}
+
+static void game_key(int key, int down)
+{
+	if (!key)
+		return;
+	if (key == GX_WHEEL_UP || key == GX_WHEEL_DOWN) {
+		/* A notch of the wheel for each press: 10 of Wayland's axis
+		 * units, about 120 pixels (Chromium scrolls 12 a unit). */
+		if (down)
+			push(CDP_SCROLL, 0, key == GX_WHEEL_UP ? -10 : 10);
+	} else if (key >= 0x110) {
+		push(CDP_BUTTON, key, down);
+	} else {
+		push(down ? CDP_KEY_DOWN : CDP_KEY_UP, key, 0);
+	}
+}
+
+/* Everything held is let go: when the overlay opens, or the mode changes. */
+static void game_release(void)
+{
+	for (int i = 0; i < GX_INPUTS; i++)
+		if (game_held & game_buttons[i])
+			game_key(game_bindings[i], 0);
+	game_held = 0;
+}
+
+static void game_input(PadState *pad)
+{
+	static u64 last;
+	static float carry_x, carry_y;
+	u64 held = padGetButtons(pad), now = armGetSystemTick();
+	HidAnalogStickState stick = padGetStickPos(pad, 1);
+	float seconds = armTicksToNs(now - last) / 1e9f, v[2] = { stick.x / 32767.0f, -stick.y / 32767.0f };
+
+	for (int i = 0; i < GX_INPUTS; i++)
+		if ((held ^ game_held) & game_buttons[i])
+			game_key(game_bindings[i], !!(held & game_buttons[i]));
+	game_held = held;
+	/* The right stick moves the mouse: slowly near the middle, up to 1000
+	 * units a second, however often the pad is looked at. */
+	last = now;
+	if (seconds > 0.05f)
+		seconds = 0.05f;
+	for (int i = 0; i < 2; i++) {
+		float a = fabsf(v[i]);
+
+		a = a < 0.12f ? 0 : (a - 0.12f) / 0.88f;
+		v[i] = copysignf(a * a * 1000.0f * seconds, v[i]);
+	}
+	carry_x += v[0];
+	carry_y += v[1];
+	if ((int)carry_x || (int)carry_y) {
+		push(CDP_MOTION, (int)carry_x, (int)carry_y);
+		carry_x -= (int)carry_x;
+		carry_y -= (int)carry_y;
+	}
+}
+
+/*
+ * The controller mode (chosen in the overlay): pages see a game controller
+ * through the Gamepad API. Chromium finds controllers the way it does on any
+ * Linux: devices of the input subsystem that udev says are joysticks. One is
+ * made with the kernel's uinput: an Xbox 360 pad, with the buttons and axes
+ * of Linux's driver for one, so that Chromium maps it to the standard layout;
+ * the Switch's B is the Xbox's A, where the buttons are. From
+ * shodowlo/chromium-nx.
+ */
+#define UI_DEV_CREATE 0x5501
+#define UI_DEV_SETUP 0x405c5503
+#define UI_ABS_SETUP 0x401c5504
+#define UI_SET_EVBIT 0x40045564
+#define UI_SET_KEYBIT 0x40045565
+#define UI_SET_ABSBIT 0x40045567
+#define EV_SYN 0
+#define EV_KEY 1
+#define EV_ABS 3
+
+static int gamepad_fd = -1;
+
+/* Linux's buttons of an Xbox 360 pad, in the order joydev numbers them, and
+ * the Switch buttons that press them (0: none, the Xbox button). */
+static const struct {
+	int code;
+	u64 button;
+} gamepad_buttons[] = {
+	{ 0x130, HidNpadButton_B },       /* BTN_A */
+	{ 0x131, HidNpadButton_A },       /* BTN_B */
+	{ 0x133, HidNpadButton_Y },       /* BTN_X */
+	{ 0x134, HidNpadButton_X },       /* BTN_Y */
+	{ 0x136, HidNpadButton_L },       /* BTN_TL */
+	{ 0x137, HidNpadButton_R },       /* BTN_TR */
+	{ 0x13a, HidNpadButton_Minus },   /* BTN_SELECT */
+	{ 0x13b, 0 },                     /* BTN_START: + let go quickly, see gamepad_input() */
+	{ 0x13c, 0 },                     /* BTN_MODE */
+	{ 0x13d, HidNpadButton_StickL },  /* BTN_THUMBL */
+	{ 0x13e, HidNpadButton_StickR },  /* BTN_THUMBR */
+};
+/* Its axes: the sticks, the triggers (0 to 255), the d-pad (-1 to 1). */
+enum { AX_X, AX_Y, AX_Z, AX_RX, AX_RY, AX_RZ, AX_HAT_X, AX_HAT_Y, AXES };
+static const int gamepad_axis_codes[AXES] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x11 };
+static int gamepad_state[sizeof(gamepad_buttons) / sizeof(gamepad_buttons[0]) + AXES];
+
+static void read_small_file(const char *path, char *out, size_t room)
+{
+	int fd = lkl_sys_open(path, LKL_O_RDONLY, 0);
+	long n = fd >= 0 ? lkl_sys_read(fd, out, room - 1) : 0;
+
+	out[n > 0 ? n : 0] = 0;
+	if (fd >= 0)
+		lkl_sys_close(fd);
+}
+
+static void write_small_file(const char *path, const char *text)
+{
+	int fd = lkl_sys_open(path, LKL_O_WRONLY | LKL_O_CREAT | LKL_O_TRUNC, 0644);
+
+	if (fd >= 0) {
+		lkl_sys_write(fd, text, strlen(text));
+		lkl_sys_close(fd);
+	}
+}
+
+/* Before the browser looks for controllers, which it does once. */
+static void gamepad_create(void)
+{
+	struct {
+		uint16_t bustype, vendor, product, version;
+		char name[80];
+		uint32_t ff_effects_max;
+	} setup = { 0x03, 0x045e, 0x028e, 0x0114, "Microsoft X-Box 360 pad", 0 };
+	struct {
+		uint16_t code, pad;
+		int32_t value, minimum, maximum, fuzz, flat, resolution;
+	} axis;
+	char path[64], dev[32];
+	int fd;
+
+	lkl_sys_mknod("/dev/uinput", LKL_S_IFCHR | 0600, 10 << 8 | 223);
+	fd = lkl_sys_open("/dev/uinput", LKL_O_WRONLY | LKL_O_NONBLOCK, 0);
+	if (fd < 0) {
+		host_log("gx: no controller for pages: no uinput (%d)\n", fd);
+		return;
+	}
+	lkl_sys_ioctl(fd, UI_SET_EVBIT, EV_KEY);
+	for (size_t i = 0; i < sizeof(gamepad_buttons) / sizeof(gamepad_buttons[0]); i++)
+		lkl_sys_ioctl(fd, UI_SET_KEYBIT, gamepad_buttons[i].code);
+	lkl_sys_ioctl(fd, UI_SET_EVBIT, EV_ABS);
+	for (int i = 0; i < AXES; i++) {
+		memset(&axis, 0, sizeof(axis));
+		axis.code = gamepad_axis_codes[i];
+		axis.minimum = i == AX_Z || i == AX_RZ ? 0 : i >= AX_HAT_X ? -1 : -32768;
+		axis.maximum = i == AX_Z || i == AX_RZ ? 255 : i >= AX_HAT_X ? 1 : 32767;
+		lkl_sys_ioctl(fd, UI_SET_ABSBIT, axis.code);
+		lkl_sys_ioctl(fd, UI_ABS_SETUP, (long)&axis);
+	}
+	if (lkl_sys_ioctl(fd, UI_DEV_SETUP, (long)&setup) < 0 || lkl_sys_ioctl(fd, UI_DEV_CREATE, 0) < 0) {
+		host_log("gx: no controller for pages: uinput said no\n");
+		lkl_sys_close(fd);
+		return;
+	}
+	gamepad_fd = fd;
+	/* Its nodes in /dev, and udev's word that they are a joystick. */
+	lkl_sys_mkdir("/dev/input", 0755);
+	lkl_sys_mkdir("/run/udev", 0755);
+	lkl_sys_mkdir("/run/udev/data", 0755);
+	for (int kind = 0; kind < 2; kind++)
+		for (int n = 0; n < 8; n++) {
+			unsigned major, minor;
+
+			snprintf(path, sizeof(path), "/sys/class/input/%s%d/dev", kind ? "event" : "js", n);
+			read_small_file(path, dev, sizeof(dev));
+			if (sscanf(dev, "%u:%u", &major, &minor) != 2)
+				continue;
+			snprintf(path, sizeof(path), "/dev/input/%s%d", kind ? "event" : "js", n);
+			lkl_sys_mknod(path, LKL_S_IFCHR | 0666, major << 8 | minor);
+			snprintf(path, sizeof(path), "/run/udev/data/c%u:%u", major, minor);
+			write_small_file(path, "I:1000000\nE:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\n"
+					       "E:ID_BUS=usb\nE:ID_VENDOR_ID=045e\nE:ID_MODEL_ID=028e\n");
+			host_log("gx: a controller for pages: /dev/input/%s%d (%u:%u)\n", kind ? "event" : "js", n,
+				 major, minor);
+		}
+}
+
+static void gamepad_send(int type, int code, int value)
+{
+	struct {
+		int64_t seconds, microseconds;
+		uint16_t type, code;
+		int32_t value;
+	} event = { 0, 0, (uint16_t)type, (uint16_t)code, value };
+
+	lkl_sys_write(gamepad_fd, (const char *)&event, sizeof(event));
+}
+
+/* The pad as it is now (neutral: nothing pressed), to Chromium. + pressed
+ * and let go within half a second is Start, held longer the overlay
+ * (plus_held()). */
+static u64 gamepad_start_until;   /* Start is pressed until then (plus_held()) */
+
+static void gamepad_input(PadState *pad, int neutral)
+{
+	const int buttons = sizeof(gamepad_buttons) / sizeof(gamepad_buttons[0]);
+	u64 held = neutral ? 0 : padGetButtons(pad), now = armGetSystemTick();
+	HidAnalogStickState left = neutral ? (HidAnalogStickState){ 0 } : padGetStickPos(pad, 0);
+	HidAnalogStickState right = neutral ? (HidAnalogStickState){ 0 } : padGetStickPos(pad, 1);
+	int state[sizeof(gamepad_state) / sizeof(gamepad_state[0])], changed = 0;
+
+	if (gamepad_fd < 0)
+		return;
+	for (int i = 0; i < buttons; i++)
+		state[i] = gamepad_buttons[i].button && (held & gamepad_buttons[i].button);
+	state[7] = !neutral && gamepad_start_until && now < gamepad_start_until;   /* Start */
+	if (!state[7])
+		gamepad_start_until = 0;
+	state[buttons + AX_X] = left.x;
+	state[buttons + AX_Y] = -left.y;
+	state[buttons + AX_RX] = right.x;
+	state[buttons + AX_RY] = -right.y;
+	state[buttons + AX_Z] = held & HidNpadButton_ZL ? 255 : 0;
+	state[buttons + AX_RZ] = held & HidNpadButton_ZR ? 255 : 0;
+	state[buttons + AX_HAT_X] = (held & HidNpadButton_Right ? 1 : 0) - (held & HidNpadButton_Left ? 1 : 0);
+	state[buttons + AX_HAT_Y] = (held & HidNpadButton_Down ? 1 : 0) - (held & HidNpadButton_Up ? 1 : 0);
+	for (int i = 0; i < buttons + AXES; i++) {
+		if (state[i] == gamepad_state[i])
+			continue;
+		if (i < buttons)
+			gamepad_send(EV_KEY, gamepad_buttons[i].code, state[i]);
+		else
+			gamepad_send(EV_ABS, gamepad_axis_codes[i - buttons], state[i]);
+		gamepad_state[i] = state[i];
+		changed = 1;
+	}
+	if (changed)
+		gamepad_send(EV_SYN, 0, 0);
+}
+
+/* +, in every mode: 1 when it has been held long enough to open the overlay
+ * (the user: the same in all of them, as the controller mode needs it); let
+ * go sooner, it is nothing, or Start for a tenth of a second in controller
+ * mode. */
+static int plus_held(PadState *pad, u64 down)
+{
+	static u64 since;
+	static int used;
+	u64 now = armGetSystemTick();
+
+	if (padGetButtons(pad) & HidNpadButton_Plus) {
+		/* Only a press seen from its start: not the + that closed the
+		 * overlay, still held. */
+		if (!since && !(down & HidNpadButton_Plus))
+			return 0;
+		if (!since) {
+			since = now;
+			used = 0;
+		}
+		if (!used && armTicksToNs(now - since) > 500000000ULL) {
+			used = 1;
+			return 1;
+		}
+		return 0;
+	}
+	if (since && !used && overlay_mode() == OVERLAY_CONTROLLER)
+		gamepad_start_until = now + armNsToTicks(100000000ULL);
+	since = 0;
+	return 0;
+}
+
+static int quit_wanted;   /* Quit, chosen in the overlay */
+static int to_menu;       /* and the menu after (the overlay's Menu) */
+
+/* A file chosen in the picker (overlay.c), for the page that asked: copied
+ * to the browser's temporary folder on the card, which the guest sees
+ * (gfuse.c), rather than the whole card shown to it. The copy is a thread of
+ * its own, a large file taking a while on the card: the browser goes on, with
+ * a bar over the page (overlay_busy()) that host_input() draws and where B
+ * stops it. */
+static struct {
+	Thread thread;
+	char from[1024], to[1200], guest[1200], name[256];
+	long long size, done;   /* done: written so far (atomic) */
+	int state;              /* 0 none, 1 copying, 2 done, 3 failed (atomic) */
+	int stop;               /* B (atomic) */
+} upload;
+
+static void upload_copy(void *arg)
+{
+	enum { CHUNK = 1 << 18 };
+	char *buf = malloc(CHUNK);
+	FILE *in = buf ? fopen(upload.from, "rb") : NULL;
+	FILE *out = in ? fopen(upload.to, "wb") : NULL;
+	int ok = out != NULL;
+	size_t n;
+
+	(void)arg;
+	while (ok && (n = fread(buf, 1, CHUNK, in)) > 0) {
+		if (fwrite(buf, 1, n, out) != n || __atomic_load_n(&upload.stop, __ATOMIC_SEQ_CST))
+			ok = 0;
+		else
+			__atomic_add_fetch(&upload.done, (long long)n, __ATOMIC_SEQ_CST);
+	}
+	if (in && ferror(in))
+		ok = 0;
+	if (out && fclose(out))
+		ok = 0;
+	if (in)
+		fclose(in);
+	free(buf);
+	if (!ok)
+		remove(upload.to);
+	__atomic_store_n(&upload.state, ok ? 2 : 3, __ATOMIC_SEQ_CST);
+}
+
+static void file_chosen(const char *host_path)
+{
+	const char *name = strrchr(host_path, '/');
+	struct stat st;
+
+	if (__atomic_load_n(&upload.state, __ATOMIC_SEQ_CST))
+		return;   /* one at a time */
+	name = name ? name + 1 : host_path;
+	snprintf(upload.from, sizeof(upload.from), "%s", host_path);
+	snprintf(upload.name, sizeof(upload.name), "%s", name);
+	snprintf(upload.to, sizeof(upload.to), GX_DIR "/tmp/%s", name);
+	snprintf(upload.guest, sizeof(upload.guest), GFUSE_TMPDIR "/%s", name);
+	upload.size = stat(host_path, &st) ? 0 : (long long)st.st_size;
+	upload.done = 0;
+	upload.stop = 0;
+	upload.state = 1;
+	/* Below the drawing chain and the page (0x3A, 0x3B): the card's share
+	 * of a turn, not the browser's. */
+	if (R_FAILED(threadCreate(&upload.thread, upload_copy, NULL, NULL, 0x4000, 0x3C, -2))) {
+		host_log("gx: the file is copied for the page without a thread of its own\n");
+		upload_copy(NULL);
+		upload.thread.handle = 0;
+	} else if (R_FAILED(threadStart(&upload.thread))) {
+		threadClose(&upload.thread);
+		upload_copy(NULL);
+		upload.thread.handle = 0;
+	}
+	overlay_busy(upload.name, 0, upload.size);
+}
+
+/* The copy's bar, about ten times a second, and its end: the file given to
+ * the page, or not. From host_input(). */
+static void upload_poll(u64 down)
+{
+	static u64 drawn_at;
+	u64 now = armGetSystemTick();
+	int state = __atomic_load_n(&upload.state, __ATOMIC_SEQ_CST);
+
+	if (!state)
+		return;
+	if (state == 1) {
+		if (down & HidNpadButton_B)
+			__atomic_store_n(&upload.stop, 1, __ATOMIC_SEQ_CST);
+		if (armTicksToNs(now - drawn_at) > 100000000ULL) {
+			drawn_at = now;
+			overlay_busy(upload.name, __atomic_load_n(&upload.done, __ATOMIC_SEQ_CST), upload.size);
+		}
+		return;
+	}
+	if (upload.thread.handle) {
+		threadWaitForExit(&upload.thread);
+		threadClose(&upload.thread);
+		upload.thread.handle = 0;
+	}
+	overlay_busy_end();
+	if (state == 2)
+		cdp_file_chosen(upload.guest);
+	else
+		host_log("gx: the file chosen was not given to the page (%s)\n",
+			 __atomic_load_n(&upload.stop, __ATOMIC_SEQ_CST) ? "stopped" : "it could not be copied");
+	__atomic_store_n(&upload.state, 0, __ATOMIC_SEQ_CST);
+}
+
+/* What was chosen in the overlay; it closes. 1 if in is to be acted on. */
+static int overlay_chose(int what, struct cdp_input *in)
+{
+	if (what == OVERLAY_NONE)
+		return 0;
+	overlay_close();
+	switch (what) {
+	case OVERLAY_FULL_SCREEN:
+		in->type = CDP_KEY;
+		in->x = 87;   /* F11 */
+		return 1;
+	case OVERLAY_ORIENTATION:
+		wl_set_portrait(!wl_portrait());
+		return 0;
+	case OVERLAY_COPY:
+	case OVERLAY_PASTE:
+		in->type = CDP_CONTROL_KEY;
+		in->x = what == OVERLAY_COPY ? 46 /* C */ : 47 /* V */;
+		return 1;
+	case OVERLAY_PICKED:
+		file_chosen(overlay_picked());
+		return 0;
+	case OVERLAY_KEYBOARD:
+		if (ask_text("Text to type", "", in->text, sizeof(in->text))) {
+			in->type = CDP_TEXT;
+			return 1;
+		}
+		return 0;
+	case OVERLAY_LAUNCHER:
+		to_menu = 1;
+		/* fall through */
+	case OVERLAY_QUIT:
+		__atomic_store_n(&quit_wanted, 1, __ATOMIC_SEQ_CST);
+		return 0;
+	}
+	return 0;
+}
+
 int host_input(struct cdp_input *in)
 {
 	static PadState pad;
-	static int ready, touching, last_x, last_y;
+	static int ready, touching, last_x, last_y, overlay_finger;
 	static int pointer_x = WL_SCREEN_WIDTH / 2, pointer_y = WL_SCREEN_HEIGHT / 2;
 	static u64 last_scroll;
 	HidTouchScreenState touch = { 0 };
@@ -4165,9 +4752,50 @@ int host_input(struct cdp_input *in)
 		ready = 1;
 	}
 	memset(in, 0, sizeof(*in));
+	if (wayland) {
+		/* A page wants a file: the picker (overlay.c), over anything. */
+		if (cdp_file_wanted()) {
+			overlay_close();
+			game_release();
+			overlay_picker_open();
+		}
+		/* The page drawn at every frame while the overlay is open. */
+		cdp_repaint(overlay_is_open() || __atomic_load_n(&upload.state, __ATOMIC_SEQ_CST));
+		/* A USB keyboard's keys, but not into the overlay. */
+		if (!queue_count && !overlay_is_open())
+			keyboard_poll();
+	}
+	/* What is waiting first, one a call. */
+	if (queue_count) {
+		in->type = queued[queue_head].type;
+		in->x = queued[queue_head].x;
+		in->y = queued[queue_head].y;
+		queue_head = (queue_head + 1) % QUEUED;
+		queue_count--;
+		return 1;
+	}
 
 	if (hidGetTouchScreenStates(&touch, 1) && touch.count) {
 		int x = touch.touches[0].x, y = touch.touches[0].y;
+
+		/* Portrait: the picture's top is on the screen's left (gl_screen()). */
+		if (wayland && wl_portrait()) {
+			int t = x;
+
+			x = WL_SCREEN_HEIGHT - 1 - y;
+			y = t;
+		}
+		/* A finger put down while the overlay is open is the overlay's,
+		 * and so is the rest of it until it is lifted. */
+		if (wayland && !touching && overlay_is_open()) {
+			if (!overlay_finger) {
+				overlay_finger = 1;
+				return overlay_chose(overlay_touch(x, y), in);
+			}
+			return 0;
+		}
+		if (overlay_finger)
+			return 0;
 
 		if (!touching || abs(x - last_x) + abs(y - last_y) >= 2) {
 			in->type = touching ? CDP_TOUCH_MOVE : CDP_TOUCH_DOWN;
@@ -4178,6 +4806,7 @@ int host_input(struct cdp_input *in)
 		}
 		return 0;
 	}
+	overlay_finger = 0;
 	if (touching) {
 		touching = 0;
 		in->type = CDP_TOUCH_UP;
@@ -4188,6 +4817,33 @@ int host_input(struct cdp_input *in)
 
 	padUpdate(&pad);
 	down = padGetButtonsDown(&pad);
+	/* A file being copied for the page: its bar, and B stops it. */
+	if (wayland && upload.state) {
+		upload_poll(down);
+		down &= ~(u64)HidNpadButton_B;
+	}
+	/* + held opens the overlay (overlay.c), which has the pad until it
+	 * closes. */
+	if (wayland && !overlay_is_open() && plus_held(&pad, down)) {
+		game_release();
+		gamepad_input(&pad, 1);
+		overlay_open(wl_full_screen());
+		return 0;
+	}
+	if (wayland && overlay_is_open()) {
+		overlay_full_screen(wl_full_screen());
+		return overlay_chose(overlay_pad(down), in);
+	}
+	if (wayland && overlay_mode() == OVERLAY_KEYBOARD_MOUSE) {
+		game_input(&pad);
+		return 0;
+	}
+	if (game_held)
+		game_release();
+	if (wayland && overlay_mode() == OVERLAY_CONTROLLER) {
+		gamepad_input(&pad, 0);
+		return 0;
+	}
 	if (down & HidNpadButton_B) {
 		in->type = CDP_BACK;
 	} else if (down & HidNpadButton_X) {
@@ -4218,9 +4874,10 @@ int host_input(struct cdp_input *in)
 		in->x = (down & HidNpadButton_Up) ? 103 : (down & HidNpadButton_Down) ? 108 :
 			(down & HidNpadButton_Left) ? 105 : 106;
 	} else if (wayland && (down & (HidNpadButton_ZL | HidNpadButton_ZR))) {
-		/* The mouse's buttons, where its pointer is: ZL the left one,
-		 * ZR the right one (a page's menu). */
-		in->type = (down & HidNpadButton_ZL) ? CDP_CLICK : CDP_RIGHT_CLICK;
+		/* The mouse's buttons, where its pointer is: ZR the left one,
+		 * ZL the right one (a page's menu), as in the keyboard and
+		 * mouse mode (keys.h; the user, 14 December). */
+		in->type = (down & HidNpadButton_ZR) ? CDP_CLICK : CDP_RIGHT_CLICK;
 		in->x = pointer_x;
 		in->y = pointer_y;
 	} else if (wayland && (down & (HidNpadButton_B | HidNpadButton_X))) {
@@ -4245,8 +4902,8 @@ int host_input(struct cdp_input *in)
 			last_scroll = now;
 			pointer_x += pointer_step(left.x);
 			pointer_y -= pointer_step(left.y);
-			pointer_x = pointer_x < 0 ? 0 : pointer_x >= WL_SCREEN_WIDTH ? WL_SCREEN_WIDTH - 1 : pointer_x;
-			pointer_y = pointer_y < 0 ? 0 : pointer_y >= WL_SCREEN_HEIGHT ? WL_SCREEN_HEIGHT - 1 : pointer_y;
+			pointer_x = pointer_x < 0 ? 0 : pointer_x >= wl_width ? wl_width - 1 : pointer_x;
+			pointer_y = pointer_y < 0 ? 0 : pointer_y >= wl_height ? wl_height - 1 : pointer_y;
 			in->type = CDP_POINTER;
 			in->x = pointer_x;
 			in->y = pointer_y;
@@ -4740,6 +5397,9 @@ static int menu(PadState *pad)
 	int show_lit = 0;          /* the tiles scrolled to the lit one, after the d-pad or an app added */
 	int a_tile = -1;           /* the tile A came down on, until it is let go */
 	u64 a_since = 0, touch_since = 0;
+	/* The line about updates (nx/update.c), looked for meanwhile. */
+	char notice[96], notice_drawn[96] = "";
+	int notice_held = 0;
 	Framebuffer fb;
 
 	consoleExit(NULL);
@@ -4750,6 +5410,7 @@ static int menu(PadState *pad)
 	framebufferMakeLinear(&fb);
 	hidInitializeTouchScreen();
 	m.button = 1;
+	update_check();
 	while (choice < 0 && appletMainLoop()) {
 		HidTouchScreenState touch = { 0 };
 		u64 now = armGetSystemTick(), down, up;
@@ -4773,10 +5434,20 @@ static int menu(PadState *pad)
 			m.lit = m.count - 1;
 		m.removing = removing >= 0 ? apps[removing].name : NULL;
 		m.removing_length = removing >= 0 ? (int)strlen(apps[removing].name) : 0;
-		m.hint = removing >= 0 ? "A: choose    B: keep" :
+		m.hint = removing >= 0 ? "A: choose    B: keep" : !m.count ? "+: quit" :
 			 m.lit == m.plus ? "A: add an app    +: quit" :
 			 m.lit >= command_count ? "A: open   Hold A: remove   +: quit" :
 			 "A: open    D-pad: choose    +: quit";
+		update_line(notice, sizeof(notice));
+		if (strcmp(notice, notice_drawn)) {
+			snprintf(notice_drawn, sizeof(notice_drawn), "%s", notice);
+			memset(drawn, -1, sizeof(drawn));
+		}
+		m.notice = notice;
+		if (update_restart_wanted()) {
+			framebufferClose(&fb);
+			update_restart();
+		}
 		m.scroll = menu_scroll(1280, 720, &m, show_lit);
 		show_lit = 0;
 		{
@@ -4831,12 +5502,16 @@ static int menu(PadState *pad)
 			continue;
 		}
 
+		if (down & HidNpadButton_X)
+			update_act();
 		/* A finger on a tile lights it, and opens it when it leaves the
-		 * screen there; one that moves scrolls the tiles. */
+		 * screen there; one that moves scrolls the tiles. A finger let go
+		 * on the notice is X. */
 		if (finger && ignored) {
 			/* Not ours. */
 		} else if (finger && !touching) {
 			held = menu_tile_at(1280, 720, &m, last_x, last_y);
+			notice_held = menu_notice_at(1280, 720, last_x, last_y);
 			from_x = last_x;
 			from_y = last_y;
 			from_scroll = m.scroll;
@@ -4867,6 +5542,9 @@ static int menu(PadState *pad)
 		} else {
 			if (held >= 0 && m.pressed)
 				act = held;
+			if (notice_held && !dragging && menu_notice_at(1280, 720, last_x, last_y))
+				update_act();
+			notice_held = 0;
 			held = -1;
 			m.pressed = 0;
 			ignored = 0;
@@ -4956,8 +5634,36 @@ static lkl_thread_t create_kernel_thread(void (*fn)(void *), void *arg)
 	return t;
 }
 
+/*
+ * The console's time zone as its settings have it ("Europe/Rome"), for the
+ * browser's TZ. Without one it was UTC: the pages showed the wrong hours, and
+ * YouTube, which holds a browser in UTC from an Italian address for a robot,
+ * stopped every video after its first minute (14 December 2026: the same
+ * Chromium on the PC stopped at 60 s in UTC and played on in Europe/Rome).
+ * The zones' rules are in the root (build-chromium.sh).
+ */
+static void console_time_zone(char *tz, size_t size)
+{
+	TimeLocationName name = { 0 };
+	Result rc = timeInitialize();
+	int ok;
+
+	if (R_SUCCEEDED(rc)) {
+		rc = timeGetDeviceLocationName(&name);
+		timeExit();
+	}
+	name.name[sizeof(name.name) - 1] = 0;
+	ok = R_SUCCEEDED(rc) && name.name[0];
+	for (const char *c = name.name; ok && *c; c++)
+		ok = isalnum((unsigned char)*c) || strchr("/_+-", *c);
+	if (ok)
+		snprintf(tz, size, "TZ=%s", name.name);
+	host_log("gx: the time zone is %s\n", ok ? name.name : "UTC (the console gave none)");
+}
+
 static void run(void *arg)
 {
+	static char guest_tz[48] = "TZ=UTC";
 	static char *guest_env[] = {
 		"PATH=/bin:/usr/bin", "HOME=/root", "LD_LIBRARY_PATH=/lib", "TMPDIR=/tmp",
 		/* No PulseAudio here: said so, its library gives up at once
@@ -4969,13 +5675,16 @@ static void run(void *arg)
 		 * a root without the library says so and goes on. */
 		"LD_PRELOAD=/lib/libgxvideo.so",
 		/* Where wl.c is, for the programs that look for a display. */
-		"XDG_RUNTIME_DIR=/run", "WAYLAND_DISPLAY=wayland-0", NULL,
+		"XDG_RUNTIME_DIR=/run", "WAYLAND_DISPLAY=wayland-0",
+		guest_tz,   /* console_time_zone() */
+		NULL,
 	};
 	struct __lkl__kernel_timespec now = { .tv_sec = time(NULL) };
 	long params[6] = { LKL_CLOCK_REALTIME, (long)&now };
 	int ret, net_id = -1, disk_id = -1, profile_id = -1;
 
 	gx_started_ns = host_now_ns();
+	console_time_zone(guest_tz, sizeof(guest_tz));
 	host_log("gx: starting the kernel (%s)\n", KERNEL_ARGS);
 	/* Where LKL's virtio devices tell the kernel they exist. */
 	lkl_host_ops.virtio_devices = lkl_virtio_devs;
@@ -5090,6 +5799,10 @@ static void run(void *arg)
 			host_exit(1);
 	}
 	populate_root();
+	if (wayland) {
+		gamepad_create();
+		overlay_bindings(game_bindings);
+	}
 	for (int i = 0; i < guest_argc; i++)
 		if (!strncmp(guest_argv[i], "--app=", 6))
 			cdp_app_url = guest_argv[i] + 6;
@@ -5117,6 +5830,8 @@ static void run(void *arg)
 	/* The pipe first: it wants the descriptors Chromium knows it by. */
 	if (browser && cdp_start(wayland))
 		host_log("gx: cannot set up the pipe to Chromium\n");
+	if (wayland && !stay_720p)
+		tv_screen();
 	if (wayland && wl_start())
 		host_log("gx: cannot open the Wayland display\n");
 	host_log("gx: running %s\n\n", guest_argv[0]);
@@ -5691,8 +6406,10 @@ int main(int argc, char **argv)
 	 * when L or R is held as the program starts, or always with "#menu".
 	 * With an app template there is always something more: its + tile. */
 	padUpdate(&pad);
-	choice = (command_count > 1 || app_template[0]) && (always_menu ||
-		 padGetButtons(&pad) & (HidNpadButton_L | HidNpadButton_R)) ? menu(&pad) : 0;
+	/* And when the browser's files are missing: the menu offers them
+	 * (nx/update.c). */
+	choice = ((command_count > 1 || app_template[0]) && (always_menu ||
+		  padGetButtons(&pad) & (HidNpadButton_L | HidNpadButton_R))) || update_files_missing() ? menu(&pad) : 0;
 	if (choice < 0) {
 		consoleExit(NULL);
 		svcExitProcess();   /* see __libnx_initheap() */
@@ -5711,6 +6428,13 @@ int main(int argc, char **argv)
 	remove(GX_DIR "/chromium-nx-prev.log");
 	rename(GX_DIR "/chromium-nx.log", GX_DIR "/chromium-nx-prev.log");
 	log_file = fopen(GX_DIR "/chromium-nx.log", "w");
+	{
+		/* The menu's updates let go of the network, for the browser's. */
+		unsigned waited = update_exit();
+
+		if (waited > 500)
+			host_log("gx: the updates took %u ms to stop\n", waited);
+	}
 	if (commands_cut)
 		host_log("gx: %d lines of programs.txt are longer than %d characters, and were left out\n",
 			 commands_cut, COMMAND_SIZE - 2);
@@ -5748,6 +6472,7 @@ int main(int argc, char **argv)
 	char *cursor = commands[choice];
 	int words_left_out = 0;
 
+	game_bindings_parse(NULL);   /* the keyboard and mouse mode's keys, unless -K says */
 	for (char *word; (word = next_word(&cursor));) {
 		/* Before the program: -t, -b, @<root image>, ><guest file to copy out>. */
 		if (!guest_argc && !strcmp(word, "-t"))
@@ -5758,8 +6483,22 @@ int main(int argc, char **argv)
 			wayland = 1;
 		else if (!guest_argc && !strcmp(word, "-P"))
 			cdp_no_previews = 1;
+		else if (!guest_argc && !strcmp(word, "-l"))
+			stay_720p = 1;
+		else if (!guest_argc && !strcmp(word, "-R"))
+			wl_set_portrait(1);   /* in portrait from the start */
+		else if (!guest_argc && !strncmp(word, "-M", 2))
+			overlay_set_mode(atoi(word + 2));   /* the pad's mode from the start (overlay.h) */
+		else if (!guest_argc && !strncmp(word, "-K", 2))
+			game_bindings_parse(word + 2);   /* the keyboard and mouse mode's keys (keys.h) */
 		else if (!guest_argc && !strncmp(word, "-Z", 2))
 			zoom_percent = atoi(word + 2);
+		else if (!guest_argc && !strcmp(word, "-Xs"))
+			cdp_test_no_script = 1;   /* an experiment: no script given to pages */
+		else if (!guest_argc && !strcmp(word, "-Xa"))
+			cdp_test_no_attach = 1;   /* an experiment: no page attached at all */
+		else if (!guest_argc && !strcmp(word, "-Xe"))
+			cdp_test_errors = 1;   /* an experiment: the pages' errors logged */
 		else if (!guest_argc && !strncmp(word, "-A", 2)) {
 			int l, t, r, b;   /* -A<left>,<top>,<right>,<bottom>: the address bar */
 
@@ -5834,9 +6573,18 @@ int main(int argc, char **argv)
 	appletLockExit();
 	/* Only the HOME menu ends this (appletMainLoop() says so): no button of
 	 * ours, as with any application. */
-	while (appletMainLoop())
+	while (appletMainLoop()) {
+		if (wayland && !stay_720p)
+			tv_screen();
+		/* Quit, or Menu, chosen in the overlay: as from the HOME menu. */
+		if (__atomic_load_n(&quit_wanted, __ATOMIC_SEQ_CST))
+			break;
 		svcSleepThread(16666666ULL);
-	host_log("gx: the HOME menu asks to close\n");
+	}
+	if (__atomic_load_n(&quit_wanted, __ATOMIC_SEQ_CST))
+		host_log("gx: the overlay asks to close%s\n", to_menu ? ", and the menu after" : "");
+	else
+		host_log("gx: the HOME menu asks to close\n");
 	sync_log();
 	/* Kernel and guest threads cannot be stopped one by one; ending the
 	 * process is the only clean way out (back to the HOME menu). */
@@ -5896,6 +6644,13 @@ int main(int argc, char **argv)
 		if (gx_tp_tab[i].guest_tp != ~0UL && gx_tp_tab[i].thread && gx_tp_tab[i].thread->host_id &&
 		    gx_tp_tab[i].thread->host_id != threadGetCurHandle())
 			svcSetThreadActivity((Handle)gx_tp_tab[i].thread->host_id, ThreadActivity_Paused);
+	/* Back to the menu (the overlay's Menu): the program started again,
+	 * as its title does it. Only a title can (a forwarder); from the
+	 * album, it closes. */
+	if (to_menu && (appletGetAppletType() == AppletType_Application ||
+			appletGetAppletType() == AppletType_SystemApplication) &&
+	    R_SUCCEEDED(appletRestartProgram(NULL, 0)))
+		svcSleepThread(5000000000ULL);   /* the system ends this process meanwhile */
 	appletUnlockExit();
 	__appExit();
 	svcExitProcess();

@@ -113,7 +113,6 @@ struct nat {
 	 * holds its one processor meanwhile. */
 	struct frame tx[TX_RING];
 	unsigned tx_head, tx_tail;         /* taken from head, put at tail */
-	unsigned long tx_dropped;
 	struct frame *queue;               /* frames for the kernel */
 	int head, count;
 	int wake_fd;                       /* a UDP socket connected to itself */
@@ -126,7 +125,7 @@ struct nat {
 	/* For nat_report(), every 10 s: what went through, and what waited. */
 	struct nat_stats {
 		unsigned long rx_bytes, tx_bytes;      /* from the host, to the host */
-		unsigned connects, connect_failed, resets, retransmits, no_slot;
+		unsigned connects, connect_failed, resets, retransmits, no_slot, probes, ring_full;
 		unsigned dns_asked, dns_answered, dns_slowest_ms;
 		unsigned slowest_connect_ms;
 	} stats;
@@ -593,6 +592,16 @@ static void tcp_timers(struct nat *nat, uint64_t now)
 				nat->stats.retransmits++;
 				c->snd_nxt = c->snd_una;
 				c->fin_sent = c->fin_acked;
+			} else if (c->snd_nxt == c->snd_una && c->buf_len && !c->guest_window &&
+				   now - c->timer > RETRANSMIT_MS) {
+				/* The guest's window is closed with data waiting:
+				 * a byte beyond it, which it drops and answers with
+				 * the window it has now (TCP's persist probe), should
+				 * the update that opened it have been lost. */
+				c->timer = now;
+				nat->stats.probes++;
+				queue_tcp(nat, c->remote, c->rport, c->gport, c->snd_una, c->rcv_nxt,
+					  TH_ACK, c->buf, 1);
 			}
 			tcp_output(nat, c);
 		}
@@ -659,6 +668,28 @@ static void udp_input(struct nat *nat, uint32_t remote, const uint8_t *udp, size
 			f->asked_at = f->first_asked = f->used;
 		}
 		nat->stats.dns_asked++;
+		/* With the diagnostics, the names the guest asks for, the first
+		 * 150: what a page reaches, its workers' included. */
+		if (gx_diag && size > 12) {
+			static int told;
+			char name[128];
+			size_t at = 12, n = 0;
+
+			while (at < size && udp[8 + at] && udp[8 + at] < 64 && n + udp[8 + at] + 1 < sizeof(name) &&
+			       at + 1 + udp[8 + at] <= size) {
+				size_t label = udp[8 + at];
+
+				if (n)
+					name[n++] = '.';
+				memcpy(name + n, udp + 8 + at + 1, label);
+				n += label;
+				at += 1 + label;
+			}
+			name[n] = 0;
+			if (n && told++ < 150)
+				host_log("gx: net: a name asked: %s (type %u)\n", name,
+					 at + 3 <= size ? get16(udp + 8 + at + 1) : 0);
+		}
 		if (nat->dns2) {
 			sa.sin_addr.s_addr = htonl(nat->dns2);
 			sendto(f->fd, udp + 8, size, MSG_NOSIGNAL, (struct sockaddr *)&sa, sizeof(sa));
@@ -710,10 +741,10 @@ void nat_report(void)
 	}
 	pthread_mutex_unlock(&nat->lock);
 	host_log("gx: net: %lu KB in, %lu KB out; %u connections opened (%u failed, %u reset, %u no room), "
-		 "%u open, %u connecting, %u retransmits; %u names asked, %u answered (%u ms at most); "
+		 "%u open, %u connecting, %u retransmits, %u window probes, %u frames dealt with at once; %u names asked, %u answered (%u ms at most); "
 		 "slowest connect %u ms\n",
 		 st.rx_bytes >> 10, st.tx_bytes >> 10, st.connects, st.connect_failed, st.resets, st.no_slot,
-		 open, connecting, st.retransmits, st.dns_asked, st.dns_answered, st.dns_slowest_ms,
+		 open, connecting, st.retransmits, st.probes, st.ring_full, st.dns_asked, st.dns_answered, st.dns_slowest_ms,
 		 st.slowest_connect_ms);
 	if (waiting)
 		host_log("gx: net: %u connections await an answer, the oldest %u ms from %u.%u.%u.%u:%u\n",
@@ -789,6 +820,9 @@ static void arp_input(struct nat *nat, const uint8_t *frame, size_t len)
 	nat->count++;
 }
 
+static void frame_from_guest(struct nat *nat, uint8_t *frame, size_t len);
+static void drain_tx(struct nat *nat);
+
 static int nat_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 {
 	struct nat *nat = (struct nat *)nd;
@@ -808,7 +842,12 @@ static int nat_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 		return total;
 
 	/* Into the ring for the poll thread, and a nudge if it was empty (it
-	 * may be waiting in poll()). Full: dropped, as a wire would. */
+	 * may be waiting in poll()). Full: those in it and this one are dealt
+	 * with here, in the kernel's context as before the ring, rather than
+	 * dropped: a dropped window update (the guest's one ACK saying it
+	 * reads again, after a full buffer) stalled the connection for good,
+	 * this end sending nothing into a window it thought closed (YouTube's
+	 * video after a minute, the console 14 December). */
 	pthread_mutex_lock(&nat->lock);
 	if (nat->tx_tail - nat->tx_head < TX_RING) {
 		struct frame *slot = &nat->tx[nat->tx_tail % TX_RING];
@@ -818,7 +857,11 @@ static int nat_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 		if (nat->tx_tail++ == nat->tx_head)
 			wake(nat);
 	} else {
-		nat->tx_dropped++;
+		nat->stats.ring_full++;
+		drain_tx(nat);
+		frame_from_guest(nat, frame, len);
+		if (nat->count)
+			wake(nat);
 	}
 	pthread_mutex_unlock(&nat->lock);
 	return total;

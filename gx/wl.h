@@ -41,6 +41,28 @@ void wl_address_bar(int left, int top, int right, int bottom);
 int wl_pointer_at(int *x, int *y);
 void wl_pointer_picture(uint8_t *rgba);
 
+/* A screen of more pixels than the console's own (1920 x 1080 on a TV), or
+ * back to 1280 x 720: before the client comes, or while it is there (the
+ * console put in its dock or taken out); a host that never calls this keeps
+ * 1280 x 720 and the client is never offered a scale. The window keeps its
+ * size in Wayland's units, 1280 x 720, as do the touch screen and the
+ * pointer; its pictures are wl_scale times as large (the client is told so
+ * with wp_fractional_scale_v1), and glwin.c lays them on a screen as large.
+ * From shodowlo/chromium-nx. */
+extern float wl_scale;
+void wl_set_screen(int width, int height);
+
+/* The screen as the window has it, in units: WL_SCREEN_WIDTH x
+ * WL_SCREEN_HEIGHT, or turned a quarter (portrait) when wl_set_portrait()
+ * asked for it; the turn happens on wl.c's thread, and wl_portrait() says
+ * when it has. glwin.c draws at this size and has the host's screen turned
+ * to match (drawn at scale 1 then). From shodowlo/chromium-nx. */
+extern int wl_width, wl_height;
+/* Whether the window has asked to fill the screen and not undone it. */
+int wl_full_screen(void);
+void wl_set_portrait(int on);
+int wl_portrait(void);
+
 /* What the host provides, called from the one thread of wl.c, together with
  * host_input() of cdp.h for what the user does. */
 

@@ -25,6 +25,9 @@ PC_SYSROOT=$PC_OUT/sysroot
 CROSS=aarch64-none-elf-
 # UNIX: AF_UNIX sockets and socketpair(), and the others as in build-lkl.sh.
 OPTIONS="UNIX TIMERFD SIGNALFD FILE_LOCKING INOTIFY_USER ADVISE_SYSCALLS FUSE_FS SQUASHFS SQUASHFS_ZSTD"
+# The controller mode's pad for pages (the Gamepad API): a uinput device,
+# which Chromium reads through joydev (host_nx.c, gamepad_create()).
+OPTIONS="$OPTIONS INPUT_EVDEV INPUT_JOYDEV INPUT_MISC INPUT_UINPUT"
 # And without these, as in build-lkl.sh: threads of the kernel nothing here
 # uses, out of the 96 an application may have.
 WITHOUT="XFS_FS BTRFS_FS BLK_DEV_NVME NVME_CORE IPV6"
@@ -128,10 +131,14 @@ ARCH="-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE"
 # The arena is as large as on the PC (Chromium fills 120 GB of addresses) if
 # the console has that much to reserve.
 CFLAGS="-g -O2 -Wall -ffunction-sections $ARCH -D__SWITCH__ -DGX_ARENA_SIZE=(512UL<<30) \
-	-I$DEVKITPRO/libnx/include -I$PORTLIBS/include -I$OUT/include -I$SRC/nx -I$SRC \
+	-I$DEVKITPRO/libnx/include -I$PORTLIBS/include -I$PORTLIBS/include/freetype2 -I$OUT/include -I$SRC/nx -I$SRC \
 	-iquote $OUT/lkl"
+# For a test of the updates (nx/update.c): GX_VERSION=<version>, and
+# UPDATE_RELEASES=http://<pc>:<port>/releases/ (scripts/release.py --local).
+[ -z "${GX_VERSION:-}" ] || CFLAGS="$CFLAGS -DGX_VERSION=\"$GX_VERSION\""
+[ -z "${UPDATE_RELEASES:-}" ] || CFLAGS="$CFLAGS -DUPDATE_RELEASES=\"$UPDATE_RELEASES\""
 objs=
-for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gpool.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/readahead.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/gfuse.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/video.c "$SRC"/host_nx.c "$SRC"/nx/bigheap.c "$SRC"/nx/menu.c \
+for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gpool.c "$SRC"/gelf.c "$SRC"/gsys.c "$SRC"/readahead.c "$SRC"/nat.c "$SRC"/cdp.c "$SRC"/gfuse.c "$SRC"/wl.c "$SRC"/glwin.c "$SRC"/overlay.c "$SRC"/video.c "$SRC"/host_nx.c "$SRC"/nx/bigheap.c "$SRC"/nx/menu.c "$SRC"/nx/update.c \
 	"$OUT"/gl_table.c "$SRC"/../nro/source/nx_host.c "$OUT"/lkl/iomem.c "$OUT"/lkl/jmp_buf.c \
 	"$OUT"/lkl/utils.c "$OUT"/lkl/virtio.c "$OUT"/lkl/virtio_net.c "$OUT"/lkl/virtio_blk.c \
 	"$OUT"/lkl/net.c "$OUT"/lkl/fs.c; do
@@ -139,14 +146,17 @@ for f in "$SRC"/tramp.S "$SRC"/nx/exception.S "$SRC"/gmem.c "$SRC"/gpool.c "$SRC
 	${CROSS}gcc $CFLAGS -c "$f" -o "$o"
 	objs="$objs $o"
 done
-# Mesa is C++ inside.
+# Mesa is C++ inside. FreeType draws the overlay's text (overlay.c), with the
+# console's own font.
 # The host's large allocations go to a region of their own (nx/bigheap.c).
 WRAP=-Wl,--wrap=malloc,--wrap=free,--wrap=calloc,--wrap=realloc,--wrap=memalign,--wrap=aligned_alloc
 ${CROSS}g++ -specs=$DEVKITPRO/libnx/switch.specs -g $ARCH $WRAP -Wl,-Map,"$OUT/gx.map" \
 	$objs "$OUT/lkl-nro.o" -L$PORTLIBS/lib -L$DEVKITPRO/libnx/lib \
 	-lavcodec -ldav1d -lswresample -lavutil \
-	-lEGL -lGLESv2 -lglapi -ldrm_nouveau -lpng -lturbojpeg -lz -lnx -lm -o "$OUT/gx.elf"
-nacptool --create "Chromium NX" "shodowlo" "0.2.0" "$OUT/gx.nacp"
+	-lEGL -lGLESv2 -lglapi -ldrm_nouveau -lcurl -lfreetype -lharfbuzz -lfreetype -lbz2 -lpng -lturbojpeg -lz -lnx -lm \
+	-o "$OUT/gx.elf"
+VERSION=${GX_VERSION:-$(sed -n 's/^#define GX_VERSION "\(.*\)"$/\1/p' "$SRC/version.h")}
+nacptool --create "Chromium NX" "shodowlo" "$VERSION" "$OUT/gx.nacp"
 elf2nro "$OUT/gx.elf" "$OUT/gx.nro" --nacp="$OUT/gx.nacp" --icon="$SRC/nx/icon.jpg"
 
 echo "== SD card"
@@ -161,7 +171,8 @@ APP=$DIST/switch/chromium-nx
 for log in "$APP"/*.log; do
 	[ ! -e "$log" ] || mv "$log" "$SRC/../$(basename "$log")"
 done
-rm -rf "$DIST"
+# Not atmosphere/: build-mesosphere.sh's package3 stays.
+rm -rf "$DIST/switch"
 mkdir -p "$APP"
 cp "$OUT/gx.nro" "$APP/chromium-nx.nro"
 # The whole browser, what runs: its own image, and its entries in the menu.

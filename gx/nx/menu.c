@@ -26,6 +26,8 @@
 #define RADIUS 18
 #define BORDER 6
 #define DIM 0x40       /* what is left of the tiles' light under a question, of 0x100 */
+#define NOTICE_Y 128   /* the notice's line, between the title and the tiles */
+#define NOTICE_H 32
 
 struct box { int x, y, w, h; };
 
@@ -77,11 +79,22 @@ int menu_tile_at(int w, int h, const struct menu *m, int x, int y)
 	return -1;
 }
 
+int menu_notice_at(int w, int h, int x, int y)
+{
+	(void)h;
+	return x >= MARGIN && x < w - MARGIN && y >= NOTICE_Y - 8 && y < NOTICE_Y + NOTICE_H + 4;
+}
+
 int menu_scroll(int w, int h, const struct menu *m, int lit_shown)
 {
-	int cols = columns(m->count), rows = (m->count + cols - 1) / cols, th = tile_height(h, m->count);
-	int most = rows * th + (rows - 1) * GAP - (h - TOP - BOTTOM), scroll = m->scroll;
+	int cols, rows, th, most, scroll = m->scroll;
 
+	if (!m->count)
+		return 0;   /* no tiles: only the notice, when the browser's files are missing */
+	cols = columns(m->count);
+	rows = (m->count + cols - 1) / cols;
+	th = tile_height(h, m->count);
+	most = rows * th + (rows - 1) * GAP - (h - TOP - BOTTOM);
 	if (lit_shown && m->lit >= 0) {
 		struct box b = tile_box(w, h, m->count, 0, m->lit);
 
@@ -97,9 +110,14 @@ int menu_scroll(int w, int h, const struct menu *m, int lit_shown)
 
 int menu_move(int count, int lit, int dx, int dy)
 {
-	int cols = columns(count), col = lit % cols, row = lit / cols;
-	int rows = (count + cols - 1) / cols;
+	int cols, col, row, rows;
 
+	if (!count)
+		return lit;
+	cols = columns(count);
+	col = lit % cols;
+	row = lit / cols;
+	rows = (count + cols - 1) / cols;
 	if (dx) {
 		/* Along the row, and on to the next row at its end. */
 		lit = (lit + dx + count) % count;
@@ -269,6 +287,15 @@ void menu_draw(uint32_t *pixels, int stride, int w, int h, const uint8_t *font, 
 			pixels[y * stride + x] = BACKGROUND;
 	text(pixels, stride, w, h, font, MARGIN, 56, title, sizeof(title) - 1, 4, TITLE);
 	text(pixels, stride, w, h, font, MARGIN, h - 72, m->hint, strlen(m->hint), 2, HINT);
+	if (m->notice && m->notice[0]) {
+		/* At the hint's size if it fits, otherwise at the font's own. */
+		int len = strlen(m->notice), scale = len * 32 <= w - 2 * MARGIN ? 2 : 1;
+
+		if (len * 16 * scale > w - 2 * MARGIN)
+			len = (w - 2 * MARGIN) / (16 * scale);
+		text(pixels, stride, w, h, font, MARGIN, NOTICE_Y + (NOTICE_H - 16 * scale) / 2, m->notice, len,
+		     scale, BORDER_LIT);
+	}
 	clip_top = TOP - BORDER;
 	clip_bottom = h - BOTTOM + BORDER;
 	for (int i = 0; i < m->count; i++) {

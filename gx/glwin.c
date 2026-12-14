@@ -57,6 +57,9 @@
 #define GL_VERTEX_SHADER 0x8B31
 
 #define MAX_WINDOWS 16
+/* The screen in pixels: 1280 x 720, or wl_scale times that on a TV (wl.h). */
+#define SCREEN_W ((int)(wl_width * wl_scale + 0.5f))
+#define SCREEN_H ((int)(wl_height * wl_scale + 0.5f))
 
 /* What libwayland-egl hands to eglCreateWindowSurface for a window, as the
  * guest has it in its memory: its size, and the wl_surface it is for, whose
@@ -88,6 +91,9 @@ static unsigned pointer_texture;     /* the mouse's pointer, drawn over everythi
 static struct window *current;       /* the one the guest has current to draw in */
 static const struct glwin_host *host;
 static void *screen, *context;
+static void *screen_config;      /* what the screen was made with: to make it again */
+static int screen_w, screen_h;   /* its size in pixels */
+static int screen_portrait;      /* and whether it is made turned (wl.h) */
 static int ready, failed, opaque;
 
 /* The host's functions, found by name once. */
@@ -96,6 +102,8 @@ static unsigned (*MakeCurrent)(void *, void *, void *, void *);
 static void *(*GetCurrentContext)(void);
 static void *(*GetCurrentSurface)(int32_t);
 static unsigned (*SwapBuffers)(void *, void *);
+static unsigned (*DestroySurface)(void *, void *);
+static void (*Finish)(void);
 static unsigned (*QuerySurface)(void *, void *, int32_t, int32_t *);
 static int32_t (*GetError)(void);
 static unsigned (*GlError)(void);
@@ -126,6 +134,7 @@ static void (*EnableVertexAttribArray)(unsigned);
 static void (*DrawArrays)(unsigned, int32_t, int32_t);
 
 static int32_t where;   /* the uniform: the rectangle a picture is drawn in */
+static int32_t turn;    /* and how the whole is turned: a 2 x 2 matrix (present()) */
 
 static int find_functions(void)
 {
@@ -136,6 +145,7 @@ static int find_functions(void)
 		{ "eglCreateContext", &CreateContext },
 		{ "eglMakeCurrent", &MakeCurrent }, { "eglGetCurrentContext", &GetCurrentContext },
 		{ "eglGetCurrentSurface", &GetCurrentSurface }, { "eglSwapBuffers", &SwapBuffers },
+		{ "eglDestroySurface", &DestroySurface }, { "glFinish", &Finish },
 		{ "eglQuerySurface", &QuerySurface }, { "eglGetError", &GetError }, { "glGetError", &GlError },
 		{ "glViewport", &Viewport }, { "glClearColor", &ClearColor }, { "glClear", &Clear },
 		{ "glGenTextures", &GenTextures }, { "glDeleteTextures", &DeleteTextures },
@@ -181,14 +191,16 @@ static struct window *window_of(void *surface)
 static void measure(struct window *w)
 {
 	/* A program that has no window to speak of has the screen. */
-	w->width = w->guest ? w->guest->width : WL_SCREEN_WIDTH;
-	w->height = w->guest ? w->guest->height : WL_SCREEN_HEIGHT;
+	/* In pixels: on a TV, the client's window is wl_scale times its size in
+	 * Wayland's units (wp_viewporter in wl.c). */
+	w->width = w->guest ? w->guest->width : SCREEN_W;
+	w->height = w->guest ? w->guest->height : SCREEN_H;
 	if (w->guest && w->guest->surface)
 		w->id = w->guest->surface->id;
-	if (w->width < 1 || w->width > WL_SCREEN_WIDTH)
-		w->width = WL_SCREEN_WIDTH;
-	if (w->height < 1 || w->height > WL_SCREEN_HEIGHT)
-		w->height = WL_SCREEN_HEIGHT;
+	if (w->width < 1 || w->width > SCREEN_W)
+		w->width = SCREEN_W;
+	if (w->height < 1 || w->height > SCREEN_H)
+		w->height = SCREEN_H;
 }
 
 /* Our context, current on the screen: made the first time, with the little
@@ -197,8 +209,9 @@ static int prepare(void *dpy, void *config)
 {
 	static const int32_t version[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
 	static const char *const vertex =
-		"attribute vec2 p; uniform vec4 r; varying vec2 t;\n"
-		"void main() { t = p; gl_Position = vec4(mix(r.xy, r.zw, p), 0.0, 1.0); }\n";
+		"attribute vec2 p; uniform vec4 r, m; varying vec2 t;\n"
+		"void main() { vec2 q = mix(r.xy, r.zw, p); t = p;\n"
+		"  gl_Position = vec4(q.x * m.x + q.y * m.y, q.x * m.z + q.y * m.w, 0.0, 1.0); }\n";
 	static const char *const fragment =
 		"precision mediump float; uniform sampler2D s; varying vec2 t;\n"
 		"void main() { gl_FragColor = texture2D(s, t); }\n";
@@ -230,9 +243,9 @@ static int prepare(void *dpy, void *config)
 	LinkProgram(program);
 	UseProgram(program);
 	where = GetUniformLocation(program, "r");
+	turn = GetUniformLocation(program, "m");
 	VertexAttribPointer(0, 2, GL_FLOAT, 0, 0, corners);
 	EnableVertexAttribArray(0);
-	Viewport(0, 0, WL_SCREEN_WIDTH, WL_SCREEN_HEIGHT);
 	BlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 	{
 		static uint8_t picture[WL_POINTER_SIZE * WL_POINTER_SIZE * 4];
@@ -277,14 +290,14 @@ static void keep(struct window *w)
 	w->drawn = 1;
 }
 
-/* Draws a picture in a rectangle of the screen; (x, y) is its top left
- * corner. */
+/* Draws a picture in a rectangle of the screen, in pixels; (x, y) is its
+ * top left corner. */
 static void draw_picture(unsigned texture, int32_t x, int32_t y, int32_t width, int32_t height, int blend)
 {
-	float left = 2.0f * x / WL_SCREEN_WIDTH - 1.0f;
-	float right = 2.0f * (x + width) / WL_SCREEN_WIDTH - 1.0f;
-	float top = 1.0f - 2.0f * y / WL_SCREEN_HEIGHT;
-	float bottom = 1.0f - 2.0f * (y + height) / WL_SCREEN_HEIGHT;
+	float left = 2.0f * x / screen_w - 1.0f;
+	float right = 2.0f * (x + width) / screen_w - 1.0f;
+	float top = 1.0f - 2.0f * y / screen_h;
+	float bottom = 1.0f - 2.0f * (y + height) / screen_h;
 
 	BindTexture(GL_TEXTURE_2D, texture);
 	if (blend)
@@ -295,10 +308,80 @@ static void draw_picture(unsigned texture, int32_t x, int32_t y, int32_t width, 
 	DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
-/* Draws one window where it goes. */
+/* Draws one window where it goes: (x, y) in the window's units, its picture
+ * in pixels. */
 static void draw(const struct window *w, int32_t x, int32_t y, int blend)
 {
-	draw_picture(w->texture, x, y, w->width, w->height, blend && !opaque);
+	draw_picture(w->texture, (int32_t)(x * wl_scale), (int32_t)(y * wl_scale), w->width, w->height,
+		     blend && !opaque);
+}
+
+/* What the host lays over the windows (its overlay), if anything: its
+ * picture goes into a texture of ours when it has changed, and is drawn with
+ * its rows from the top, where the windows' go from the bottom. */
+static void draw_overlay(void)
+{
+	static unsigned texture, serial = ~0u;
+	const uint32_t *picture;
+	int x, y, width, height;
+	unsigned now;
+	float left, right, top, bottom;
+
+	if (!host->overlay || !(picture = host->overlay(&x, &y, &width, &height, &now)))
+		return;
+	if (!texture) {
+		GenTextures(1, &texture);
+		BindTexture(GL_TEXTURE_2D, texture);
+		TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	}
+	BindTexture(GL_TEXTURE_2D, texture);
+	if (now != serial) {
+		TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, picture);
+		serial = now;
+	}
+	left = 2.0f * x / screen_w - 1.0f;
+	right = 2.0f * (x + width) / screen_w - 1.0f;
+	top = 1.0f - 2.0f * y / screen_h;
+	bottom = 1.0f - 2.0f * (y + height) / screen_h;
+	Enable(GL_BLEND);
+	Uniform4f(where, left, top, right, bottom);
+	DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+/* The console went into its dock or out of it, or the screen turned (wl.c,
+ * rescale() and turn()): the screen is made again at the new size. On the guest's thread that draws, in the
+ * middle of its eglSwapBuffers(): what the guest had current on the old
+ * screen is to be the new one. From shodowlo/chromium-nx. */
+static int remake_screen(void *dpy, void **was_draw, void **was_read)
+{
+	void *old = screen, *fresh;
+
+	/* All it was asked done first: the old screen's buffers are the
+	 * window's until then. */
+	if (context && MakeCurrent(dpy, screen, screen, context))
+		Finish();
+	MakeCurrent(dpy, NULL, NULL, NULL);
+	DestroySurface(dpy, old);
+	screen_portrait = wl_height > wl_width;
+	screen_w = SCREEN_W;
+	screen_h = SCREEN_H;
+	fresh = host->screen(dpy, screen_config);
+	if (!fresh) {
+		host_log("gx: gl: the screen could not be made again\n");
+		failed = 1;
+		return -1;
+	}
+	screen = fresh;
+	if (*was_draw == old)
+		*was_draw = screen;
+	if (*was_read == old)
+		*was_read = screen;
+	host_log("gx: gl: the screen is %s, %dx%d\n", screen_portrait ? "portrait" : "landscape", screen_w,
+		 screen_h);
+	return MakeCurrent(dpy, screen, screen, context) ? 0 : -1;
 }
 
 /* The screen, from all the windows there are; keeping first what was just
@@ -315,6 +398,26 @@ static void present(void *dpy, struct window *presented, unsigned gone)
 			keep(presented);
 		if (gone)
 			DeleteTextures(1, &gone);
+		/* Made larger or smaller (the dock), or turned. */
+		if (((wl_height > wl_width) != screen_portrait || SCREEN_W != screen_w || SCREEN_H != screen_h) &&
+		    screen_config && remake_screen(dpy, &was_draw, &was_read)) {
+			MakeCurrent(dpy, was_draw, was_read, was_context);
+			return;
+		}
+		/* Portrait: the screen is a square, as long as its long side
+		 * (the client draws its tall window in it), of which the
+		 * console shows the top as it is held flat (gl_screen()); the
+		 * picture is turned there, its top to the left. A TV shows no
+		 * picture the console turns itself, and one taller than it. */
+		if (screen_portrait) {
+			int side = screen_h > screen_w ? screen_h : screen_w;
+
+			Viewport(0, side - screen_w, screen_h, screen_w);
+			Uniform4f(turn, 0, -1, 1, 0);
+		} else {
+			Viewport(0, 0, screen_w, screen_h);
+			Uniform4f(turn, 1, 0, 0, 1);
+		}
 		ClearColor(0, 0, 0, 1);
 		Clear(GL_COLOR_BUFFER_BIT);
 		/* The window, then the popups in the order wl.c has them, which
@@ -328,10 +431,15 @@ static void present(void *dpy, struct window *presented, unsigned gone)
 				if (windows[i].used && windows[i].drawn && windows[i].guest &&
 				    wl_surface_place(windows[i].id, &x, &y) == 2 + order)
 					draw(&windows[i], x, y, 1);
-		/* And the mouse's pointer, if it is in use, over all of it. */
-		if (wl_pointer_at(&x, &y))
-			draw_picture(pointer_texture, x - WL_POINTER_SIZE / 2, y - WL_POINTER_SIZE / 2,
-				     WL_POINTER_SIZE, WL_POINTER_SIZE, 1);
+		/* And the mouse's pointer, if it is in use, over all of it: made
+		 * for the console's 1280 x 720, larger on a larger screen. */
+		if (wl_pointer_at(&x, &y)) {
+			int32_t size = (int32_t)(WL_POINTER_SIZE * wl_scale + 0.5f);
+
+			draw_picture(pointer_texture, (int32_t)(x * wl_scale) - size / 2,
+				     (int32_t)(y * wl_scale) - size / 2, size, size, 1);
+		}
+		draw_overlay();
 		if (host->presented)
 			host->presented(dpy, screen);
 		SwapBuffers(dpy, screen);
@@ -354,9 +462,13 @@ void *glwin_create(void *dpy, void *config, void *guest_window)
 		void *was_context = GetCurrentContext();
 		void *was_draw = GetCurrentSurface(EGL_DRAW), *was_read = GetCurrentSurface(EGL_READ);
 
+		screen_portrait = wl_height > wl_width;
+		screen_w = SCREEN_W;
+		screen_h = SCREEN_H;
 		screen = host->screen(dpy, config);
 		if (!screen)
 			return NULL;
+		screen_config = config;
 		prepare(dpy, config);
 		MakeCurrent(dpy, was_draw, was_read, was_context);
 	}
@@ -398,7 +510,7 @@ int glwin_swap(void *dpy, void *surface)
 	}
 	/* A popup that is drawn this way has no picture of the other kind to
 	 * give wl.c its size, which it needs to tell what a finger is on. */
-	wl_surface_size(w->id, w->width, w->height);
+	wl_surface_size(w->id, (int)(w->width / wl_scale + 0.5f), (int)(w->height / wl_scale + 0.5f));
 	present(dpy, w, 0);
 	return 1;
 }

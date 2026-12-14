@@ -32,6 +32,15 @@ static int pressure_id;          /* the id of the last one, for its answer */
 static int ask, wanted, page_action;   /* between wl.c's thread and ours */
 static int wanted_x, wanted_y;         /* where, for a CDP_CLICK wanted */
 static int pointer_action;            /* 1: pictures for the mouse's pointer, 2: no more */
+/* Who wants those pictures: the pointer moving (cdp_pointer()), the overlay
+ * open (cdp_repaint()). */
+static int pointer_wants, overlay_wants;
+/* A page's file chooser (<input type=file>): Chromium has no dialog of its
+ * own to show here, so it says when one is wanted (Page.fileChooserOpened)
+ * and the file is given back to it (cdp_file_chosen()). From
+ * shodowlo/chromium-nx. */
+static char chooser_session[128], chosen[1100];
+static int chooser_node, chooser_wanted, chosen_ready;
 /* With a window there may be several pages, one per tab, each with a session
  * of its own; they come and go as tabs do. */
 #define MAX_PAGES 16
@@ -164,10 +173,39 @@ static const char page_script[] =
 	"location.href='https://clients2.google.com/service/update2/crx?response=redirect&prodversion='"
 	"+(/Chrome\\/([\\d.]+)/.exec(navigator.userAgent)||[0,'154.0.0.0'])[1]"
 	"+'&acceptformat=crx3&x=id%3D'+i+'%26installsource%3Dondemand%26uc'},true)}"
+	/* Our names on the window are not listed (Object.keys, for..in):
+	 * sites that look for robots look for such things. */
+	";window.__gxTap=0;['__gx','__gxText','__gxPlace','__gxTap','__gxNP'].forEach(function(n){"
+	"if(n in window)Object.defineProperty(window,n,{value:window[n],writable:true,configurable:true,enumerable:false})})"
+	"})()";
+
+/* The same refusals in a page's workers: a player can make its MediaSource
+ * there (YouTube does, on its desktop site), where the page's script does not
+ * reach, and then plays AV1 or VP9, which the processor decodes at a few
+ * pictures a second. Each worker is held at its start until this has run.
+ * From shodowlo/chromium-nx. */
+static const char worker_script[] =
+	"(function(){if(self.__gx)return;self.__gx=1;"
+	"var no=/vp8|vp9|vp09|av01/i;"
+	"var W=new WeakMap(),T=Function.prototype.toString;"
+	"Function.prototype.toString=function toString(){return W.has(this)?W.get(this):T.call(this)};"
+	"W.set(Function.prototype.toString,T.call(T));"
+	"function nat(g,f){W.set(g,T.call(f));Object.defineProperty(g,'name',{value:f.name});return g}"
+	"function tall(t){var m=/height=(\\d+)/.exec(t),r=/framerate=([\\d.]+)/.exec(t);"
+	"return m&&+m[1]>720||r&&+r[1]>30}"
+	"function not(o,f){var g=o&&o[f];if(g)o[f]=nat(function(t){return no.test(t)||tall(t)?false:"
+	"g.apply(this,arguments)},g)}"
+	"not(self.MediaSource,'isTypeSupported');not(self.ManagedMediaSource,'isTypeSupported');"
+	"var mc=self.navigator&&navigator.mediaCapabilities,di=mc&&mc.decodingInfo;"
+	"if(di)mc.decodingInfo=nat(function(c){var v=c&&c.video;"
+	"if(v&&(no.test(v.contentType)||v.height>720||v.framerate>30))"
+	"return Promise.resolve({supported:false,smooth:false,powerEfficient:false});"
+	"return di.apply(this,arguments)},di)"
 	"})()";
 static char session[128];   /* the page we are attached to, once we are */
 
 int cdp_no_previews;
+int cdp_test_no_script, cdp_test_no_attach, cdp_test_errors;   /* -Xs, -Xa, -Xe (host_nx.c) */
 const char *cdp_app_url;
 
 /*
@@ -500,6 +538,211 @@ static void json_escape(char *out, size_t room, const char *text)
 	out[n] = 0;
 }
 
+/* The page's script as it is given (-P turns the previews' part on: "np=0"
+ * is in it once), escaped for JSON. */
+static void page_source(char *script, size_t room)
+{
+	static char source[sizeof(page_script)];
+	char *np;
+
+	memcpy(source, page_script, sizeof(page_script));
+	if (cdp_no_previews && (np = strstr(source, "var np=0;")))
+		np[7] = '1';
+	json_escape(script, room, source);
+}
+
+/* With the diagnostics, what a page says of the browser that a site can
+ * hold against it, as a robot check reads it: the time zone (UTC, from an
+ * Italian address, stopped YouTube's videos after a minute:
+ * console_time_zone() in host_nx.c), navigator.webdriver, the screen and the
+ * window, touch and pointer, WebGL, a canvas's pixels, audio, plugins. To
+ * compare the console with a PC where YouTube plays on. */
+static const char probe_script[] =
+	"(()=>{const r=[],t=(n,f)=>{try{r.push(n+' '+f())}catch(e){r.push(n+' !'+e.name)}};"
+	"t('zone',()=>Intl.DateTimeFormat().resolvedOptions().timeZone+' '+(-new Date().getTimezoneOffset()));"
+	"t('webdriver',()=>navigator.webdriver);"
+	"t('screen',()=>[screen.width,screen.height,screen.availWidth,screen.availHeight,screen.colorDepth,devicePixelRatio].join(','));"
+	"t('window',()=>[innerWidth,innerHeight,outerWidth,outerHeight,screenX,screenY].join(','));"
+	"t('touch',()=>navigator.maxTouchPoints+' '+matchMedia('(pointer:coarse)').matches+' '+matchMedia('(hover:hover)').matches+' '+('ontouchstart' in window));"
+	"t('cores',()=>navigator.hardwareConcurrency+' '+navigator.deviceMemory);"
+	"t('plugins',()=>navigator.plugins.length+' '+navigator.mimeTypes.length+' '+navigator.pdfViewerEnabled);"
+	"t('webgl',()=>{const g=document.createElement('canvas').getContext('webgl');if(!g)return 'none';"
+	"const d=g.getExtension('WEBGL_debug_renderer_info');return (d?g.getParameter(d.UNMASKED_VENDOR_WEBGL)+' / '+g.getParameter(d.UNMASKED_RENDERER_WEBGL):'?')+' '+g.getSupportedExtensions().length});"
+	"t('canvas',()=>{const c=document.createElement('canvas');c.width=64;c.height=16;const x=c.getContext('2d');"
+	"x.fillStyle='#f60';x.fillRect(0,0,32,16);x.fillStyle='#069';x.font='11px sans-serif';x.fillText('gx 1.0',2,12);"
+	"const d=x.getImageData(0,0,64,16).data;let h=0,n=0;for(let i=0;i<d.length;i++){h=(h*31+d[i])>>>0;n+=d[i]?1:0}return h.toString(16)+' '+n});"
+	"t('audio',()=>{const a=new (self.AudioContext||self.webkitAudioContext)();const v=a.sampleRate+' '+a.baseLatency+' '+a.destination.maxChannelCount+' '+a.state;a.close();return v});"
+	"t('connection',()=>navigator.connection?navigator.connection.effectiveType+' '+navigator.connection.rtt+' '+navigator.connection.downlink:'none');"
+	"t('chrome',()=>typeof window.chrome+' '+Object.keys(window.chrome||{}).join('+'));"
+	"t('timer',()=>{let a=performance.now(),b;do{b=performance.now()}while(b==a);return (b-a).toFixed(3)});"
+	"t('visible',()=>document.visibilityState+' '+document.hasFocus());"
+	"return 'gx-probe:'+location.host+': '+r.join('; ')})()";
+
+static void probe(const char *sid)
+{
+	static char script[4096], params[4300];
+
+	json_escape(script, sizeof(script), probe_script);
+	snprintf(params, sizeof(params), "{\"expression\":\"%s\",\"returnByValue\":true}", script);
+	send_command(sid, "Runtime.evaluate", params);
+}
+
+/*
+ * The page's script once more, for the document it has now and those after
+ * it: what was asked when the page was attached stops reaching its documents
+ * once it goes from Chromium's own new tab page (chrome://) to a site, whose
+ * frame is another; and YouTube, told it could play AV1, played it on the
+ * processor. At its navigation and at its DOM, before a player is made; twice
+ * in one document is nothing, the script looks for itself. From
+ * shodowlo/chromium-nx.
+ */
+static void inject_again(const char *message)
+{
+	static char script[8192], params[8400];
+	char sid[128];
+
+	if (cdp_test_no_script || string_value(message, "sessionId", sid, sizeof(sid)) <= 0)
+		return;
+	page_source(script, sizeof(script));
+	snprintf(params, sizeof(params), "{\"source\":\"%s\"}", script);
+	send_command(sid, "Page.addScriptToEvaluateOnNewDocument", params);
+	snprintf(params, sizeof(params), "{\"expression\":\"%s\"}", script);
+	send_command(sid, "Runtime.evaluate", params);
+	if (gx_diag && strstr(message, "Page.domContentEventFired"))
+		probe(sid);
+}
+
+/* An experiment (-Xe): the page's uncaught exceptions, its console's errors
+ * and warnings and the browser's own about it, the first 80, cut at 300
+ * characters each. */
+static void page_errors(const char *message)
+{
+	static int told;
+	const char *what = strstr(message, "\"description\":\"");
+	char line[301];
+	size_t n = 0;
+
+	if (told >= 80)
+		return;
+	if (strstr(message, "Runtime.consoleAPICalled") && !strstr(message, "\"type\":\"error\"") &&
+	    !strstr(message, "\"type\":\"warning\""))
+		return;
+	if (strstr(message, "Log.entryAdded") && !strstr(message, "\"level\":\"error\"") &&
+	    !strstr(message, "\"level\":\"warning\""))
+		return;
+	if (!what)
+		what = strstr(message, "\"text\":\"");
+	if (!what)
+		what = strstr(message, "\"value\":\"");
+	if (!what)
+		return;
+	what = strchr(what, ':') + 2;
+	while (what[n] && n + 1 < sizeof(line) && !(what[n] == '"' && what[n - 1] != '\\'))
+		n++;
+	memcpy(line, what, n);
+	line[n] = 0;
+	told++;
+	host_log("gx: page error (%s): %s\n",
+		 strstr(message, "exceptionThrown") ? "exception" : strstr(message, "Log.entryAdded") ? "browser" : "console",
+		 line);
+}
+
+/* The address of a response, without its query: host and path, cut at room
+ * (YouTube's video addresses are longer than any buffer worth having). */
+static void response_address(const char *message, char *out, size_t room)
+{
+	const char *start = strstr(message, "\"url\":\"");
+	size_t n = 0;
+
+	out[0] = 0;
+	if (!start)
+		return;
+	start += 7;
+	while (start[n] && start[n] != '"' && start[n] != '?' && n + 1 < room)
+		n++;
+	memcpy(out, start, n);
+	out[n] = 0;
+}
+
+/* With the diagnostics: every address the pages and their workers ask for,
+ * once each (host and path, without the query), the first 300: the way a
+ * player goes, its checks included. */
+static void requested(const char *message)
+{
+	static uint32_t seen[1024];
+	static int told;
+	const char *request = strstr(message, "\"request\":{");
+	char url[120];
+	uint32_t hash = 2166136261u;
+
+	if (!request || told >= 600)
+		return;
+	response_address(request, url, sizeof(url));
+	if (!url[0] || !strncmp(url, "data:", 5) || !strncmp(url, "blob:", 5) ||
+	    !strncmp(url, "chrome:", 7) || !strncmp(url, "chrome-extension:", 17))
+		return;
+	for (const char *c = url; *c; c++)
+		hash = (hash ^ (uint8_t)*c) * 16777619u;
+	if (!hash)
+		hash = 1;
+	for (int i = 0; i < 1024; i++) {
+		uint32_t *slot = &seen[(hash + i) % 1024];
+
+		if (*slot == hash)
+			return;
+		if (!*slot) {
+			*slot = hash;
+			break;
+		}
+	}
+	told++;
+	host_log("gx: request: %s\n", url);
+	/* What YouTube's player tells of its attestation (BotGuard), the
+	 * first 800 characters of each. */
+	if (strstr(url, "/youtubei/v1/att/")) {
+		const char *body = strstr(message, "\"postData\":\"");
+
+		if (body)
+			host_log("gx: request: its body: %.800s\n", body + 12);
+	}
+}
+
+/* With the diagnostics: what the network says to the pages, for YouTube's
+ * video that stops after a minute of it: every refusal and failure, and the
+ * answers of its video servers and of its checks (the player's, BotGuard's
+ * attestation), the first 120 lines. */
+static void network_said(const char *message)
+{
+	static int told, videos;
+	static uint64_t first;
+	const char *status = strstr(message, "\"status\":");
+	char url[120], error[96] = "";
+	int code = status ? atoi(status + 9) : 0, wanted;
+	uint64_t now = host_now_ns();
+
+	if (!first)
+		first = now;
+	if (told >= 120)
+		return;
+	if (strstr(message, "Network.loadingFailed")) {
+		string_value(message, "errorText", error, sizeof(error));
+		if (!strcmp(error, "net::ERR_ABORTED"))
+			return;
+		told++;
+		host_log("gx: network: at %.1f s a request failed: %s\n", (now - first) / 1e9, error);
+		return;
+	}
+	response_address(message, url, sizeof(url));
+	wanted = code >= 400 ||
+		 (strstr(url, "googlevideo.com") && (code != 200 || videos++ < 10 || videos % 20 == 0)) ||
+		 strstr(url, "jnn-pa.googleapis.com") || strstr(url, "/youtubei/v1/player") ||
+		 strstr(url, "/youtubei/v1/att/") || strstr(url, "/api/jnn/");
+	if (!wanted)
+		return;
+	told++;
+	host_log("gx: network: at %.1f s %d for %s\n", (now - first) / 1e9, code, url);
+}
+
 /* With a window: pages that appear are given the script, and what they say
  * is passed on to wl.c. */
 static void handle_window_message(const char *message)
@@ -518,9 +761,26 @@ static void handle_window_message(const char *message)
 		char script[8192], params[8400];
 		int slot = -1;
 
-		if (!strstr(message, "\"type\":\"page\"") ||
-		    string_value(message, "sessionId", id, sizeof(id)) <= 0)
+		if (string_value(message, "sessionId", id, sizeof(id)) <= 0)
 			return;
+		if (!strstr(message, "\"type\":\"page\"")) {
+			/* A page's worker, held at its start (below): the
+			 * refusals, and it goes on. */
+			if (strstr(message, "\"type\":\"worker\"") && !cdp_test_no_script) {
+				static int said;
+
+				if (said++ < 3)
+					host_log("gx: a worker of a page: no VP9 or AV1 in it either\n");
+				json_escape(script, sizeof(script), worker_script);
+				snprintf(params, sizeof(params), "{\"expression\":\"%s\"}", script);
+				send_command(id, "Runtime.evaluate", params);
+			}
+			/* Its requests too, with the diagnostics (requested()). */
+			if (gx_diag && strstr(message, "\"type\":\"worker\""))
+				send_command(id, "Network.enable", "{}");
+			send_command(id, "Runtime.runIfWaitingForDebugger", "{}");
+			return;
+		}
 		for (int i = 0; i < MAX_PAGES; i++) {
 			if (!strcmp(pages[i], id))
 				return;
@@ -530,23 +790,33 @@ static void handle_window_message(const char *message)
 		if (slot < 0)
 			return;
 		strcpy(pages[slot], id);
-		{
-			/* -P turns the previews' part on: "np=0" is in it once. */
-			static char source[sizeof(page_script)];
-			char *np;
-
-			memcpy(source, page_script, sizeof(page_script));
-			if (cdp_no_previews && (np = strstr(source, "var np=0;")))
-				np[7] = '1';
-			json_escape(script, sizeof(script), source);
-		}
+		page_source(script, sizeof(script));
 		send_command(id, "Page.enable", "{}");
-		if (gx_diag)
+		/* Its dedicated workers, each held at its start for
+		 * worker_script; not service workers (an extension's, with a
+		 * debugger on it, is kept alive by it: see cdp_thread()). */
+		send_command(id, "Target.setAutoAttach", "{\"autoAttach\":true,"
+			     "\"waitForDebuggerOnStart\":true,\"flatten\":true,"
+			     "\"filter\":[{\"type\":\"worker\",\"exclude\":false},{\"exclude\":true}]}");
+		send_command(id, "Page.setInterceptFileChooserDialog", "{\"enabled\":true}");
+		/* An experiment: the page's errors, which only come with
+		 * Runtime.enable (page_errors()). */
+		if (cdp_test_errors) {
+			send_command(id, "Runtime.enable", "{}");
+			send_command(id, "Log.enable", "{}");
+		}
+		if (gx_diag) {
 			send_command(id, "Performance.enable", "{}");
-		snprintf(params, sizeof(params), "{\"source\":\"%s\"}", script);
-		send_command(id, "Page.addScriptToEvaluateOnNewDocument", params);
-		snprintf(params, sizeof(params), "{\"expression\":\"%s\"}", script);
-		send_command(id, "Runtime.evaluate", params);
+			/* For YouTube's videos that stop after a minute: what
+			 * its servers answer (network_said()). */
+			send_command(id, "Network.enable", "{}");
+		}
+		if (!cdp_test_no_script) {
+			snprintf(params, sizeof(params), "{\"source\":\"%s\"}", script);
+			send_command(id, "Page.addScriptToEvaluateOnNewDocument", params);
+			snprintf(params, sizeof(params), "{\"expression\":\"%s\"}", script);
+			send_command(id, "Runtime.evaluate", params);
+		}
 		/* A page that waits for its debugger goes on: one opened by
 		 * another (window.open) did, though it said it did not, and
 		 * with one process for all of them every page waited with it,
@@ -563,6 +833,38 @@ static void handle_window_message(const char *message)
 		for (int i = 0; i < MAX_PAGES; i++)
 			if (!strcmp(pages[i], id))
 				pages[i][0] = 0;
+	} else if ((strstr(message, "\"method\":\"Page.frameNavigated\"") && !strstr(message, "\"parentId\"")) ||
+		   strstr(message, "\"method\":\"Page.domContentEventFired\"")) {
+		inject_again(message);
+	} else if (cdp_test_errors && (strstr(message, "\"method\":\"Runtime.exceptionThrown\"") ||
+				       strstr(message, "\"method\":\"Runtime.consoleAPICalled\"") ||
+				       strstr(message, "\"method\":\"Log.entryAdded\""))) {
+		page_errors(message);
+	} else if (gx_diag && strstr(message, "\"method\":\"Page.loadEventFired\"")) {
+		/* And at the load: a first document may have had its DOM
+		 * before the page was attached. */
+		if (string_value(message, "sessionId", id, sizeof(id)) > 0)
+			probe(id);
+	} else if (gx_diag && strstr(message, "\"value\":\"gx-probe:")) {
+		const char *at = strstr(message, "gx-probe:") + 9, *end = strchr(at, '"');
+
+		int left = end ? (int)(end - at) : 400;
+
+		/* In pieces: a line of the log holds 512 characters. */
+		for (int i = 0; left > 0 && i < 4; i++, at += 400, left -= 400)
+			host_log("gx: probe%s %.*s\n", i ? " (on):" : ":", left < 400 ? left : 400, at);
+	} else if (gx_diag && strstr(message, "\"method\":\"Network.requestWillBeSent\"")) {
+		requested(message);
+	} else if (gx_diag && (strstr(message, "\"method\":\"Network.responseReceived\"") ||
+				strstr(message, "\"method\":\"Network.loadingFailed\""))) {
+		network_said(message);
+	} else if (strstr(message, "\"method\":\"Page.fileChooserOpened\"")) {
+		const char *node = strstr(message, "\"backendNodeId\":");
+
+		if (node && string_value(message, "sessionId", chooser_session, sizeof(chooser_session)) > 0) {
+			chooser_node = atoi(node + 16);
+			__atomic_store_n(&chooser_wanted, 1, __ATOMIC_SEQ_CST);
+		}
 	} else if (strstr(message, "\"value\":\"gx-tap-text:")) {
 		__atomic_store_n(&wanted, CDP_KEYBOARD, __ATOMIC_SEQ_CST);
 	} else if (ask_deadline && strstr(message, "\"value\":\"gx-text:")) {
@@ -735,11 +1037,12 @@ static void handle_input(const struct cdp_input *in)
 #define METRICS_EVERY 30000000000ULL
 static int metrics_first_id, metrics_last_id;
 static const char buffered_script[] =
-	"(()=>{let s=0,n=0,p=0;for(const v of document.querySelectorAll('video')){n++;p+=!v.paused;"
+	"(()=>{let s=0,n=0,p=0,t='';for(const v of document.querySelectorAll('video')){n++;p+=!v.paused;"
+	"if(!t&&v.currentTime)t=' (played to '+v.currentTime.toFixed(0)+' s, ready '+v.readyState+')';"
 	"for(let i=0;i<v.buffered.length;i++)s+=v.buffered.end(i)-v.buffered.start(i)}"
 	"const m=performance.memory;"
 	"return 'gx-buf:'+n+':'+s.toFixed(0)+':'+(m?m.jsHeapSizeLimit>>20:0)+':'+p+':'+innerWidth+':'+devicePixelRatio"
-	"+':'+(window.__gxNP?__gxNP():'-')+':'+location.host+location.pathname.slice(0,24)})()";
+	"+':'+(window.__gxNP?__gxNP():'-')+':'+location.host+location.pathname.slice(0,24)+t})()";
 
 static void ask_metrics(void)
 {
@@ -887,7 +1190,7 @@ static void cdp_thread(void *arg)
 
 			/* Pages are handed to us as they appear, once the browser
 			 * has heard that we want them. */
-			if (!page_count && waited++ % 50 == 0)
+			if (!page_count && !cdp_test_no_attach && waited++ % 50 == 0) {
 				send_command("", "Target.setAutoAttach", "{\"autoAttach\":true,"
 					     "\"waitForDebuggerOnStart\":false,\"flatten\":true,"
 					     /* Pages only: an extension's service worker with
@@ -895,6 +1198,14 @@ static void cdp_thread(void *arg)
 					      * browser's extensions crashed at closing on that
 					      * (a freed record in extensions' ProcessManager). */
 					     "\"filter\":[{\"type\":\"page\",\"exclude\":false},{\"exclude\":true}]}");
+				/* Every download goes straight to the card's downloads
+				 * folder (gfuse.c): "Save link as" and "Save image as"
+				 * ask where with a dialog Chromium has none of here,
+				 * whatever the policy says, and nothing happened. From
+				 * shodowlo/chromium-nx. */
+				send_command("", "Browser.setDownloadBehavior", "{\"behavior\":\"allow\","
+					     "\"downloadPath\":\"/root/Downloads\"}");
+			}
 			switch (__atomic_exchange_n(&page_action, CDP_NONE, __ATOMIC_SEQ_CST)) {
 			case CDP_BACK:
 				snprintf(params, sizeof(params), "{\"expression\":\"if(%s)history.back()\"}", seen);
@@ -914,6 +1225,14 @@ static void cdp_thread(void *arg)
 				page_command("Runtime.evaluate", params);
 				page_command("Page.bringToFront", "{}");
 				break;
+			}
+			if (__atomic_exchange_n(&chosen_ready, 0, __ATOMIC_SEQ_CST) && chooser_session[0]) {
+				char file[1200], text[1400];
+
+				json_escape(file, sizeof(file), chosen);
+				snprintf(text, sizeof(text), "{\"files\":[\"%s\"],\"backendNodeId\":%d}", file,
+					 chooser_node);
+				send_command(chooser_session, "DOM.setFileInputFiles", text);
 			}
 			if ((frames = __atomic_exchange_n(&pointer_action, 0, __ATOMIC_SEQ_CST))) {
 				/* Pictures while the mouse's pointer moves (wl.c), which
@@ -997,12 +1316,39 @@ int cdp_page(int what)
 	return 1;
 }
 
+static void pictures_wanted(void)
+{
+	__atomic_store_n(&pointer_action,
+			 __atomic_load_n(&pointer_wants, __ATOMIC_SEQ_CST) ||
+			 __atomic_load_n(&overlay_wants, __ATOMIC_SEQ_CST) ? 1 : 2, __ATOMIC_SEQ_CST);
+}
+
 int cdp_pointer(int frames)
 {
 	if (!window || !page_count)
 		return 0;
-	__atomic_store_n(&pointer_action, frames ? 1 : 2, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&pointer_wants, !!frames, __ATOMIC_SEQ_CST);
+	pictures_wanted();
 	return 1;
+}
+
+void cdp_repaint(int on)
+{
+	if (!window || __atomic_load_n(&overlay_wants, __ATOMIC_SEQ_CST) == !!on)
+		return;
+	__atomic_store_n(&overlay_wants, !!on, __ATOMIC_SEQ_CST);
+	pictures_wanted();
+}
+
+int cdp_file_wanted(void)
+{
+	return __atomic_exchange_n(&chooser_wanted, 0, __ATOMIC_SEQ_CST);
+}
+
+void cdp_file_chosen(const char *guest_path)
+{
+	snprintf(chosen, sizeof(chosen), "%s", guest_path);
+	__atomic_store_n(&chosen_ready, 1, __ATOMIC_SEQ_CST);
 }
 
 int cdp_wanted(int *x, int *y)

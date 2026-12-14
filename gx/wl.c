@@ -34,6 +34,8 @@ enum {
 	T_REGION, T_SEAT, T_TOUCH, T_POINTER, T_KEYBOARD, T_OUTPUT, T_SUBCOMPOSITOR,
 	T_SUBSURFACE, T_WM_BASE, T_POSITIONER, T_XDG_SURFACE, T_TOPLEVEL, T_POPUP,
 	T_DECORATION_MANAGER, T_DECORATION, T_DATA_MANAGER, T_DATA_SOURCE, T_DATA_DEVICE,
+	T_VIEWPORTER, T_VIEWPORT, T_FRACTION_MANAGER, T_FRACTION,
+	T_RELATIVE_MANAGER, T_RELATIVE_POINTER, T_CONSTRAINTS, T_LOCKED, T_CONFINED,
 };
 
 static const char *const type_names[] = {
@@ -42,6 +44,9 @@ static const char *const type_names[] = {
 	"wl_subcompositor", "wl_subsurface", "xdg_wm_base", "xdg_positioner", "xdg_surface",
 	"xdg_toplevel", "xdg_popup", "zxdg_decoration_manager_v1", "zxdg_toplevel_decoration_v1",
 	"wl_data_device_manager", "wl_data_source", "wl_data_device",
+	"wp_viewporter", "wp_viewport", "wp_fractional_scale_manager_v1", "wp_fractional_scale_v1",
+	"zwp_relative_pointer_manager_v1", "zwp_relative_pointer_v1", "zwp_pointer_constraints_v1",
+	"zwp_locked_pointer_v1", "zwp_confined_pointer_v1",
 };
 
 /* What the registry announces; the name of a global is its place here + 1. */
@@ -63,7 +68,32 @@ static const struct {
 	 * how the text of a field gets to the on-screen keyboard to be edited
 	 * (see edit_step()). */
 	{ "wl_data_device_manager", 3, T_DATA_MANAGER },
+	/* A page that locks the mouse (a game that turns the view with it) is
+	 * given its moves as they are, not where it is (the pointer stays where
+	 * it was locked). The pad moves it in the keyboard and mouse mode
+	 * (overlay.c). From shodowlo/chromium-nx. */
+	{ "zwp_relative_pointer_manager_v1", 1, T_RELATIVE_MANAGER },
+	{ "zwp_pointer_constraints_v1", 1, T_CONSTRAINTS },
+	/* On a TV only (wl_scale > 1, which is not a whole number): the client
+	 * is told to draw wl_scale pixels to the window's unit, and says with a
+	 * viewport that its pictures, that large, are to be shown at the
+	 * window's size. glwin.c lays them on the screen as they are, so what
+	 * it asks of a viewport needs nothing more. Offered only when the host
+	 * said the screen may change (wl_set_screen()). */
+	{ "wp_viewporter", 1, T_VIEWPORTER },
+	{ "wp_fractional_scale_manager_v1", 1, T_FRACTION_MANAGER },
 };
+
+float wl_scale = 1;   /* the screen's pixels to a unit of the window (wl.h) */
+/* The scale the host wants (wl_set_screen()), in 120ths as
+ * wp_fractional_scale_v1 has it, and whether it may change at all. */
+static int scale_wanted = 120, scalable;
+/* The screen as the window has it, in units: turned a quarter (portrait) or
+ * not (wl.h). */
+int wl_width = WL_SCREEN_WIDTH, wl_height = WL_SCREEN_HEIGHT;
+static int portrait, portrait_wanted;
+/* The relative pointer the client made, and its lock on the pointer, if any. */
+static uint32_t relative_id, locked_id;
 
 struct object {
 	uint8_t type;
@@ -466,10 +496,10 @@ static void place_popup(const struct positioner *q, int32_t x, int32_t y, int32_
 	y += q->y + (a[1] < 0 ? 0 : a[1] > 0 ? q->h : q->h / 2) + q->dy;
 	x -= g[0] < 0 ? q->width : g[0] > 0 ? 0 : q->width / 2;
 	y -= g[1] < 0 ? q->height : g[1] > 0 ? 0 : q->height / 2;
-	if (x + q->width > WL_SCREEN_WIDTH)
-		x = WL_SCREEN_WIDTH - q->width;
-	if (y + q->height > WL_SCREEN_HEIGHT)
-		y = WL_SCREEN_HEIGHT - q->height;
+	if (x + q->width > wl_width)
+		x = wl_width - q->width;
+	if (y + q->height > wl_height)
+		y = wl_height - q->height;
 	*px = x < 0 ? 0 : x;
 	*py = y < 0 ? 0 : y;
 }
@@ -515,7 +545,7 @@ static void configure_window(struct object *surface)
 {
 	static const uint32_t states[] = { 1, 4, 2 };
 
-	event(surface->toplevel, 0, "iia", WL_SCREEN_WIDTH, WL_SCREEN_HEIGHT, states,
+	event(surface->toplevel, 0, "iia", wl_width, wl_height, states,
 	      surface->full_screen ? 3 : 2);
 	event(surface->xdg, 0, "u", serial++);   /* xdg_surface.configure */
 }
@@ -689,7 +719,8 @@ static void bind_global(const uint32_t *w)
 	case T_OUTPUT:
 		output_id = id;
 		event(id, 0, "iiiiissi", 0, 0, 137, 77, 0, "gx", "screen", 0);
-		event(id, 1, "uiii", 3, WL_SCREEN_WIDTH, WL_SCREEN_HEIGHT, 60000);
+		/* In the window's units: the client has wl_scale from wp_fractional_scale_v1. */
+		event(id, 1, "uiii", 3, wl_width, wl_height, 60000);
 		if (version >= 2) {
 			event(id, 3, "i", 1);   /* scale */
 			event(id, 2, "");       /* done */
@@ -713,7 +744,9 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 		} else if (opcode == 1) {     /* get_registry */
 			create(w[0], T_REGISTRY, 1);
 			for (uint32_t i = 0; i < sizeof(globals) / sizeof(globals[0]); i++)
-				event(w[0], 0, "usu", i + 1, globals[i].interface, globals[i].version);
+				if ((globals[i].type != T_VIEWPORTER && globals[i].type != T_FRACTION_MANAGER) ||
+				    scalable)
+					event(w[0], 0, "usu", i + 1, globals[i].interface, globals[i].version);
 		}
 		break;
 	case T_REGISTRY:
@@ -1054,6 +1087,63 @@ static void request(uint32_t id, uint16_t opcode, const uint32_t *w, uint32_t wo
 			delete_id(id);
 		}
 		break;
+	case T_VIEWPORTER:
+		if (opcode == 0)
+			delete_id(id);
+		else if (opcode == 1)         /* get_viewport(new id, surface) */
+			create(w[0], T_VIEWPORT, 1)->surface = w[1];
+		break;
+	case T_VIEWPORT:
+		if (opcode == 0)              /* destroy; set_source, set_destination: see globals */
+			delete_id(id);
+		break;
+	case T_FRACTION_MANAGER:
+		if (opcode == 0) {
+			delete_id(id);
+		} else if (opcode == 1) {     /* get_fractional_scale(new id, surface) */
+			create(w[0], T_FRACTION, 1);
+			event(w[0], 0, "u", (uint32_t)(wl_scale * 120 + 0.5f));   /* preferred_scale */
+		}
+		break;
+	case T_FRACTION:
+		if (opcode == 0)
+			delete_id(id);
+		break;
+	case T_RELATIVE_MANAGER:
+		if (opcode == 0) {
+			delete_id(id);
+		} else if (opcode == 1) {     /* get_relative_pointer */
+			create(w[0], T_RELATIVE_POINTER, 1);
+			relative_id = w[0];
+		}
+		break;
+	case T_RELATIVE_POINTER:
+		if (opcode == 0) {
+			if (id == relative_id)
+				relative_id = 0;
+			delete_id(id);
+		}
+		break;
+	case T_CONSTRAINTS:
+		if (opcode == 0) {
+			delete_id(id);
+		} else if (opcode == 1) {     /* lock_pointer: granted at once */
+			create(w[0], T_LOCKED, 1);
+			locked_id = w[0];
+			event(w[0], 0, "");       /* locked */
+		} else if (opcode == 2) {     /* confine_pointer: it cannot leave the screen anyway */
+			create(w[0], T_CONFINED, 1);
+			event(w[0], 0, "");       /* confined */
+		}
+		break;
+	case T_LOCKED:
+	case T_CONFINED:
+		if (opcode == 0) {
+			if (id == locked_id)
+				locked_id = 0;
+			delete_id(id);
+		}
+		break;
 	case T_DECORATION_MANAGER:
 		if (opcode == 0) {
 			delete_id(id);
@@ -1246,6 +1336,11 @@ static void pointer_tick(uint64_t now)
 		pointer_frames = 0;
 }
 
+int wl_full_screen(void)
+{
+	return main_surface && main_surface < MAX_OBJECTS && objects[main_surface].full_screen;
+}
+
 int wl_pointer_at(int *x, int *y)
 {
 	*x = pointer_x;
@@ -1304,7 +1399,7 @@ static void long_press_check(uint64_t now)
  * buttons then): another window's cross (a popup's, an extension's) closes
  * that window alone.
  */
-#define BUTTONS_LEFT (WL_SCREEN_WIDTH - 100)
+#define BUTTONS_LEFT (wl_width - 100)
 #define BUTTONS_BOTTOM 41
 
 static int buttons_held;
@@ -1431,7 +1526,7 @@ static void input(const struct cdp_input *in, uint32_t ms)
 	case CDP_SCROLL:
 		if (pointer_id) {
 			if (!pointer_on)
-				pointer_to(main_surface, WL_SCREEN_WIDTH / 2, WL_SCREEN_HEIGHT / 2, ms);
+				pointer_to(main_surface, wl_width / 2, wl_height / 2, ms);
 			event(pointer_id, 4, "uuf", ms, 0, in->y);   /* axis: vertical */
 			if (objects[pointer_id].version >= 5)
 				event(pointer_id, 5, "");                /* frame */
@@ -1442,6 +1537,67 @@ static void input(const struct cdp_input *in, uint32_t ms)
 		break;
 	case CDP_KEY:
 		press_key(in->x, 0, ms);
+		break;
+	case CDP_CONTROL_KEY:
+		press_control(in->x, ms);
+		break;
+	case CDP_BUTTON:
+		/* A mouse button held (in->y 1) or let go, where the pointer is:
+		 * the keyboard and mouse mode's. */
+		if (pointer_id) {
+			if (!pointer_on)
+				pointer_to(main_surface, pointer_x, pointer_y, ms);
+			event(pointer_id, 3, "uuuu", serial++, ms, in->x, in->y);
+			if (objects[pointer_id].version >= 5)
+				event(pointer_id, 5, "");
+		}
+		break;
+	case CDP_MOTION:
+		/* The mouse moved by (x, y): given as it is to a page that
+		 * locked it, the pointer moved otherwise. */
+		if (!pointer_id)
+			break;
+		if (locked_id && relative_id) {
+			uint64_t us = host_now_ns() / 1000;
+
+			if (!pointer_on)
+				pointer_to(main_surface, pointer_x, pointer_y, ms);
+			event(relative_id, 0, "uuffff", (uint32_t)(us >> 32), (uint32_t)us, in->x, in->y,
+			      in->x, in->y);
+			if (objects[pointer_id].version >= 5)
+				event(pointer_id, 5, "");
+		} else {
+			int32_t dx, dy;
+			uint32_t surface;
+
+			pointer_x += in->x;
+			pointer_y += in->y;
+			pointer_x = pointer_x < 0 ? 0 : pointer_x >= wl_width ? wl_width - 1 : pointer_x;
+			pointer_y = pointer_y < 0 ? 0 : pointer_y >= wl_height ? wl_height - 1 : pointer_y;
+			surface = surface_at(pointer_x, pointer_y, &dx, &dy);
+			pointer_to(surface, pointer_x - dx, pointer_y - dy, ms);
+			if (pointer_shown)
+				pointer_changed();
+			else
+				show_pointer(1);
+		}
+		break;
+	case CDP_KEY_DOWN:
+	case CDP_KEY_UP:
+		if (keyboard_id && keyboard_inside && has_keymap) {
+			/* Shift, Control, Alt and the logo key: the client is
+			 * told which are held (the masks of the US key map).
+			 * From shodowlo/chromium-nx. */
+			static uint32_t held;
+			uint32_t key = (uint32_t)in->x, mask = key == 42 || key == 54 ? 1 : key == 29 || key == 97 ? 4 :
+				key == 56 || key == 100 ? 8 : key == 125 || key == 126 ? 64 : 0;
+
+			event(keyboard_id, 3, "uuuu", serial++, ms, key, in->type == CDP_KEY_DOWN);
+			if (mask) {
+				held = in->type == CDP_KEY_DOWN ? held | mask : held & ~mask;
+				event(keyboard_id, 4, "uuuuu", serial++, held, 0, 0, 0);
+			}
+		}
 		break;
 	case CDP_ACTIVATE:
 		/* Text is edited, anything else gets the Enter key; the page
@@ -1661,6 +1817,81 @@ static int receive(void)
 	return 1;
 }
 
+void wl_set_screen(int width, int height)
+{
+	int scale = height * 120 / WL_SCREEN_HEIGHT;
+
+	(void)width;
+	/* Before the client, at once; after, on wl.c's thread (rescale()). */
+	if (!scalable)
+		wl_scale = scale / 120.0f;
+	scalable = 1;
+	__atomic_store_n(&scale_wanted, scale, __ATOMIC_SEQ_CST);
+}
+
+/* The scale to draw at: the host's, but 1 in portrait. A turned screen is a
+ * square as long as its long side (glwin.c), and one of 1920 x 1920 is more
+ * than the GPU has room for beside a browser full screen. */
+static int scale_now(void)
+{
+	return __atomic_load_n(&portrait_wanted, __ATOMIC_SEQ_CST) ? 120 :
+	       __atomic_load_n(&scale_wanted, __ATOMIC_SEQ_CST);
+}
+
+void wl_set_portrait(int on)
+{
+	__atomic_store_n(&portrait_wanted, !!on, __ATOMIC_SEQ_CST);
+}
+
+int wl_portrait(void)
+{
+	return __atomic_load_n(&portrait, __ATOMIC_SEQ_CST);
+}
+
+/* The screen turned: the output and the window are told its new size, and
+ * glwin.c, seeing it, turns the picture (host_nx.c's gl_screen()). The
+ * address bar is as far from the right edge as it was. From
+ * shodowlo/chromium-nx. */
+static void turn(void)
+{
+	int was_width = wl_width;
+
+	__atomic_store_n(&portrait, portrait_wanted, __ATOMIC_SEQ_CST);
+	wl_width = portrait ? WL_SCREEN_HEIGHT : WL_SCREEN_WIDTH;
+	wl_height = portrait ? WL_SCREEN_WIDTH : WL_SCREEN_HEIGHT;
+	address_right += wl_width - was_width;
+	if (output_id && output_id < MAX_OBJECTS && objects[output_id].type == T_OUTPUT) {
+		event(output_id, 1, "uiii", 3, wl_width, wl_height, 60000);
+		if (objects[output_id].version >= 2)
+			event(output_id, 2, "");   /* done */
+	}
+	if (main_surface < MAX_OBJECTS && objects[main_surface].configured)
+		configure_window(&objects[main_surface]);
+	pointer_x = wl_width / 2;
+	pointer_y = wl_height / 2;
+	host_log("gx: wayland: the screen is now %dx%d\n", wl_width, wl_height);
+}
+
+/* The console went into its dock or out of it, or the screen turned: the
+ * client is told the new scale and draws its pictures that large, and
+ * glwin.c, seeing wl_scale change, makes the screen again at the new size
+ * (host_nx.c's gl_screen()). The window and all else keep their size in
+ * units. */
+static void rescale(void)
+{
+	int scale = scale_now();
+
+	wl_scale = scale / 120.0f;
+	for (uint32_t id = 1; id < MAX_OBJECTS; id++)
+		if (objects[id].type == T_FRACTION)
+			event(id, 0, "u", (uint32_t)scale);   /* preferred_scale */
+	/* What the window is asked to be is where the client takes it up. */
+	if (main_surface < MAX_OBJECTS && objects[main_surface].configured)
+		configure_window(&objects[main_surface]);
+	host_log("gx: wayland: the window is drawn at %d x %d pixels\n",
+		 (int)(wl_width * wl_scale + 0.5f), (int)(wl_height * wl_scale + 0.5f));
+}
+
 static int listener = -1;
 
 static void wl_thread(void *arg)
@@ -1688,6 +1919,15 @@ static void wl_thread(void *arg)
 		now = host_now_ns();
 		while (host_input(&in))
 			input(&in, (uint32_t)(now / 1000000));
+		/* Into portrait, smaller first; out of it, larger after: the
+		 * screen is never a square of the larger scale. */
+		if (__atomic_load_n(&portrait_wanted, __ATOMIC_SEQ_CST) && !portrait &&
+		    scale_now() != (int)(wl_scale * 120 + 0.5f))
+			rescale();
+		if (__atomic_load_n(&portrait_wanted, __ATOMIC_SEQ_CST) != portrait)
+			turn();
+		if (scale_now() != (int)(wl_scale * 120 + 0.5f))
+			rescale();
 		if (address_touched && now - address_touched > ADDRESS_FOCUS_NS) {
 			address_touched = 0;
 			edit_is_address = 1;
