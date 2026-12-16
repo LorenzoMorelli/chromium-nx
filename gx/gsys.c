@@ -610,6 +610,19 @@ static long dispatch(struct gx_frame *f, struct gx_thread *self)
 			return -GX_EINVAL;
 		memset((void *)f->x[2], 1, (f->x[1] + 4095) >> 12);
 		return 0;
+	case 160: {
+		/* uname: the kernel is LKL, whose machine is "lkl", and the
+		 * guest's programs run on an arm64 processor. Chromium took
+		 * "lkl" for an unknown 32-bit one and told every site so (its
+		 * client hints: architecture "", bitness "32", 16 December
+		 * 2026). The machine is the fifth of the structure's six
+		 * fields of 65 bytes. */
+		long ret = lkl_syscall(nr, params);
+
+		if (!ret)
+			strcpy((char *)f->x[0] + 4 * 65, "aarch64");
+		return ret;
+	}
 
 	case GX_SYS_HOST_SYMBOL: {
 		void *fn = host_symbol((const char *)f->x[0]);

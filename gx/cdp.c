@@ -551,42 +551,6 @@ static void page_source(char *script, size_t room)
 	json_escape(script, room, source);
 }
 
-/* With the diagnostics, what a page says of the browser that a site can
- * hold against it, as a robot check reads it: the time zone (UTC, from an
- * Italian address, stopped YouTube's videos after a minute:
- * console_time_zone() in host_nx.c), navigator.webdriver, the screen and the
- * window, touch and pointer, WebGL, a canvas's pixels, audio, plugins. To
- * compare the console with a PC where YouTube plays on. */
-static const char probe_script[] =
-	"(()=>{const r=[],t=(n,f)=>{try{r.push(n+' '+f())}catch(e){r.push(n+' !'+e.name)}};"
-	"t('zone',()=>Intl.DateTimeFormat().resolvedOptions().timeZone+' '+(-new Date().getTimezoneOffset()));"
-	"t('webdriver',()=>navigator.webdriver);"
-	"t('screen',()=>[screen.width,screen.height,screen.availWidth,screen.availHeight,screen.colorDepth,devicePixelRatio].join(','));"
-	"t('window',()=>[innerWidth,innerHeight,outerWidth,outerHeight,screenX,screenY].join(','));"
-	"t('touch',()=>navigator.maxTouchPoints+' '+matchMedia('(pointer:coarse)').matches+' '+matchMedia('(hover:hover)').matches+' '+('ontouchstart' in window));"
-	"t('cores',()=>navigator.hardwareConcurrency+' '+navigator.deviceMemory);"
-	"t('plugins',()=>navigator.plugins.length+' '+navigator.mimeTypes.length+' '+navigator.pdfViewerEnabled);"
-	"t('webgl',()=>{const g=document.createElement('canvas').getContext('webgl');if(!g)return 'none';"
-	"const d=g.getExtension('WEBGL_debug_renderer_info');return (d?g.getParameter(d.UNMASKED_VENDOR_WEBGL)+' / '+g.getParameter(d.UNMASKED_RENDERER_WEBGL):'?')+' '+g.getSupportedExtensions().length});"
-	"t('canvas',()=>{const c=document.createElement('canvas');c.width=64;c.height=16;const x=c.getContext('2d');"
-	"x.fillStyle='#f60';x.fillRect(0,0,32,16);x.fillStyle='#069';x.font='11px sans-serif';x.fillText('gx 1.0',2,12);"
-	"const d=x.getImageData(0,0,64,16).data;let h=0,n=0;for(let i=0;i<d.length;i++){h=(h*31+d[i])>>>0;n+=d[i]?1:0}return h.toString(16)+' '+n});"
-	"t('audio',()=>{const a=new (self.AudioContext||self.webkitAudioContext)();const v=a.sampleRate+' '+a.baseLatency+' '+a.destination.maxChannelCount+' '+a.state;a.close();return v});"
-	"t('connection',()=>navigator.connection?navigator.connection.effectiveType+' '+navigator.connection.rtt+' '+navigator.connection.downlink:'none');"
-	"t('chrome',()=>typeof window.chrome+' '+Object.keys(window.chrome||{}).join('+'));"
-	"t('timer',()=>{let a=performance.now(),b;do{b=performance.now()}while(b==a);return (b-a).toFixed(3)});"
-	"t('visible',()=>document.visibilityState+' '+document.hasFocus());"
-	"return 'gx-probe:'+location.host+': '+r.join('; ')})()";
-
-static void probe(const char *sid)
-{
-	static char script[4096], params[4300];
-
-	json_escape(script, sizeof(script), probe_script);
-	snprintf(params, sizeof(params), "{\"expression\":\"%s\",\"returnByValue\":true}", script);
-	send_command(sid, "Runtime.evaluate", params);
-}
-
 /*
  * The page's script once more, for the document it has now and those after
  * it: what was asked when the page was attached stops reaching its documents
@@ -608,8 +572,6 @@ static void inject_again(const char *message)
 	send_command(sid, "Page.addScriptToEvaluateOnNewDocument", params);
 	snprintf(params, sizeof(params), "{\"expression\":\"%s\"}", script);
 	send_command(sid, "Runtime.evaluate", params);
-	if (gx_diag && strstr(message, "Page.domContentEventFired"))
-		probe(sid);
 }
 
 /* An experiment (-Xe): the page's uncaught exceptions, its console's errors
@@ -840,19 +802,6 @@ static void handle_window_message(const char *message)
 				       strstr(message, "\"method\":\"Runtime.consoleAPICalled\"") ||
 				       strstr(message, "\"method\":\"Log.entryAdded\""))) {
 		page_errors(message);
-	} else if (gx_diag && strstr(message, "\"method\":\"Page.loadEventFired\"")) {
-		/* And at the load: a first document may have had its DOM
-		 * before the page was attached. */
-		if (string_value(message, "sessionId", id, sizeof(id)) > 0)
-			probe(id);
-	} else if (gx_diag && strstr(message, "\"value\":\"gx-probe:")) {
-		const char *at = strstr(message, "gx-probe:") + 9, *end = strchr(at, '"');
-
-		int left = end ? (int)(end - at) : 400;
-
-		/* In pieces: a line of the log holds 512 characters. */
-		for (int i = 0; left > 0 && i < 4; i++, at += 400, left -= 400)
-			host_log("gx: probe%s %.*s\n", i ? " (on):" : ":", left < 400 ? left : 400, at);
 	} else if (gx_diag && strstr(message, "\"method\":\"Network.requestWillBeSent\"")) {
 		requested(message);
 	} else if (gx_diag && (strstr(message, "\"method\":\"Network.responseReceived\"") ||
