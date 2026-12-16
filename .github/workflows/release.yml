@@ -1,0 +1,58 @@
+# A release of Chromium NX, made from nothing when a tag v<version> is pushed:
+# the two build containers (gx/docker/setup.sh), LKL for the bench, gx and its
+# tests, Chromium's image, the NRO, then scripts/release.py, which publishes
+# gx/dist-nx with manifest.txt for the menu's updates (gx/nx/update.c).
+#
+#   git tag v0.2.0 && git push origin v0.2.0
+#
+# The tag has to be gx/version.h's version: the program compares the two.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag is gx/version.h's version
+        run: |
+          v=$(sed -n 's/^#define GX_VERSION "\(.*\)"$/\1/p' gx/version.h)
+          echo "version.h says $v, the tag is $GITHUB_REF_NAME"
+          [ "v$v" = "$GITHUB_REF_NAME" ]
+
+      # The runner has some 14 GB free; the containers, the kernel's two
+      # builds and Chromium's images take more than that.
+      - name: Room on the disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker image prune -af >/dev/null
+          df -h /
+
+      # The containers can write into the checkout (gx/dist-nx), as root.
+      - name: The build containers
+        run: BENCH_CPUS=$(nproc) BENCH_MEMORY=12g bash gx/docker/setup.sh
+
+      - name: LKL for the bench
+        run: docker exec lkl-gx bash -c "JOBS=$(nproc) bash /project/gx/build-lkl.sh"
+
+      - name: gx and its tests
+        run: docker exec lkl-gx bash /project/gx/build-pc.sh
+
+      - name: Chromium's image
+        run: docker exec lkl-gx bash -c "JOBS=$(nproc) bash /project/gx/build-chromium.sh"
+
+      - name: The NRO
+        run: docker exec lkl-gx-nx bash -c "JOBS=$(nproc) bash /project/gx/build-nx.sh"
+
+      - name: The release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py
