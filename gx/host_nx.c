@@ -4,10 +4,9 @@
  *
  * On the SD card:
  *   sdmc:/gx/sysroot/      copied to the root of the LKL filesystem
- *   sdmc:/gx/programs.txt  one command per line: the first runs, the others
- *                          are a menu of tiles (nx/menu.c) when L or R is held
- *                          at the start (always with a line "#menu"), each
- *                          under the name in brackets if it starts with one. Before the
+ *   sdmc:/gx/programs.txt  one command per line, each a tile of the menu
+ *                          (nx/menu.c), which always comes first, under the
+ *                          name in brackets if it starts with one. Before the
  *                          program: -t traces the guest's syscalls, -b gives
  *                          a headless Chromium the screen and the controls
  *                          (cdp.c; the keys are at host_input()), -w is a
@@ -5111,7 +5110,6 @@ static int import_tree(const char *host, const char *guest)
 /* The last one is for the app chosen, made from app_template. */
 static char commands[MAX_COMMANDS + 1][COMMAND_SIZE];
 static int commands_cut;                /* lines too long, left out: said in the log */
-static int always_menu;                /* programs.txt has a line "#menu" */
 /* The apps the user adds from the menu: a site in a window of its own, the
  * entry of programs.txt's line "#app <gx's options and the program>" with
  * --app=<address> after it. They are kept in apps.txt, a line each: the
@@ -5199,9 +5197,7 @@ static void read_commands(void)
 			continue;
 		}
 		line[strcspn(line, "\r\n")] = 0;
-		if (!strcmp(line, "#menu"))
-			always_menu = 1;
-		else if (!strcmp(line, "#diag"))
+		if (!strcmp(line, "#diag"))
 			gx_diag = 1;
 		else if (!strncmp(line, "#app ", 5))
 			strcpy(app_template, line + 5);
@@ -6402,14 +6398,12 @@ int main(int argc, char **argv)
 	mkdir(GX_DIR, 0777);
 	read_commands();
 	read_apps();
-	/* The first command runs straight away; the others are a menu, shown
-	 * when L or R is held as the program starts, or always with "#menu".
-	 * With an app template there is always something more: its + tile. */
+	/* The menu always comes first: it is where the updates are offered
+	 * (nx/update.c), and a programs.txt without "#menu" (once needed to
+	 * show it; such a line is now ignored) went straight to the browser
+	 * and never saw them. */
 	padUpdate(&pad);
-	/* And when the browser's files are missing: the menu offers them
-	 * (nx/update.c). */
-	choice = ((command_count > 1 || app_template[0]) && (always_menu ||
-		  padGetButtons(&pad) & (HidNpadButton_L | HidNpadButton_R))) || update_files_missing() ? menu(&pad) : 0;
+	choice = menu(&pad);
 	if (choice < 0) {
 		consoleExit(NULL);
 		svcExitProcess();   /* see __libnx_initheap() */

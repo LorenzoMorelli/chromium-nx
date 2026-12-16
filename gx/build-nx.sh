@@ -199,7 +199,6 @@ if [ -e "$PC_OUT/chromium-full-switch.sqfs" ] && [ -e "$PC_OUT/chromium-full.cmd
 	# memory taken (runs 156 and 161).
 	G="--use-gl=angle --use-angle=gles-egl --ignore-gpu-blocklist --disable-gpu-sandbox --in-process-gpu --enable-low-end-device-mode --js-flags=\"--max-old-space-size=400 --no-memory-reducer --no-optimize-for-size\" --force-gpu-mem-available-mb=64 --skia-resource-cache-limit-mb=32"
 	{
-		echo "#menu"
 		# Kept alive without windows (--keep-alive-for-test, a switch
 		# of Chromium's own): the X of the last tab ended the browser,
 		# the screen left black; gx opens a window again (cdp.c,
