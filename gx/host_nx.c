@@ -6493,12 +6493,6 @@ int main(int argc, char **argv)
 			game_bindings_parse(word + 2);   /* the keyboard and mouse mode's keys (keys.h) */
 		else if (!guest_argc && !strncmp(word, "-Z", 2))
 			zoom_percent = atoi(word + 2);
-		else if (!guest_argc && !strcmp(word, "-Xs"))
-			cdp_test_no_script = 1;   /* an experiment: no script given to pages */
-		else if (!guest_argc && !strcmp(word, "-Xa"))
-			cdp_test_no_attach = 1;   /* an experiment: no page attached at all */
-		else if (!guest_argc && !strcmp(word, "-Xe"))
-			cdp_test_errors = 1;   /* an experiment: the pages' errors logged */
 		else if (!guest_argc && !strncmp(word, "-A", 2)) {
 			int l, t, r, b;   /* -A<left>,<top>,<right>,<bottom>: the address bar */
 

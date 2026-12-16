@@ -205,7 +205,6 @@ static const char worker_script[] =
 static char session[128];   /* the page we are attached to, once we are */
 
 int cdp_no_previews;
-int cdp_test_no_script, cdp_test_no_attach, cdp_test_errors;   /* -Xs, -Xa, -Xe (host_nx.c) */
 const char *cdp_app_url;
 
 /*
@@ -565,144 +564,13 @@ static void inject_again(const char *message)
 	static char script[8192], params[8400];
 	char sid[128];
 
-	if (cdp_test_no_script || string_value(message, "sessionId", sid, sizeof(sid)) <= 0)
+	if (string_value(message, "sessionId", sid, sizeof(sid)) <= 0)
 		return;
 	page_source(script, sizeof(script));
 	snprintf(params, sizeof(params), "{\"source\":\"%s\"}", script);
 	send_command(sid, "Page.addScriptToEvaluateOnNewDocument", params);
 	snprintf(params, sizeof(params), "{\"expression\":\"%s\"}", script);
 	send_command(sid, "Runtime.evaluate", params);
-}
-
-/* An experiment (-Xe): the page's uncaught exceptions, its console's errors
- * and warnings and the browser's own about it, the first 80, cut at 300
- * characters each. */
-static void page_errors(const char *message)
-{
-	static int told;
-	const char *what = strstr(message, "\"description\":\"");
-	char line[301];
-	size_t n = 0;
-
-	if (told >= 80)
-		return;
-	if (strstr(message, "Runtime.consoleAPICalled") && !strstr(message, "\"type\":\"error\"") &&
-	    !strstr(message, "\"type\":\"warning\""))
-		return;
-	if (strstr(message, "Log.entryAdded") && !strstr(message, "\"level\":\"error\"") &&
-	    !strstr(message, "\"level\":\"warning\""))
-		return;
-	if (!what)
-		what = strstr(message, "\"text\":\"");
-	if (!what)
-		what = strstr(message, "\"value\":\"");
-	if (!what)
-		return;
-	what = strchr(what, ':') + 2;
-	while (what[n] && n + 1 < sizeof(line) && !(what[n] == '"' && what[n - 1] != '\\'))
-		n++;
-	memcpy(line, what, n);
-	line[n] = 0;
-	told++;
-	host_log("gx: page error (%s): %s\n",
-		 strstr(message, "exceptionThrown") ? "exception" : strstr(message, "Log.entryAdded") ? "browser" : "console",
-		 line);
-}
-
-/* The address of a response, without its query: host and path, cut at room
- * (YouTube's video addresses are longer than any buffer worth having). */
-static void response_address(const char *message, char *out, size_t room)
-{
-	const char *start = strstr(message, "\"url\":\"");
-	size_t n = 0;
-
-	out[0] = 0;
-	if (!start)
-		return;
-	start += 7;
-	while (start[n] && start[n] != '"' && start[n] != '?' && n + 1 < room)
-		n++;
-	memcpy(out, start, n);
-	out[n] = 0;
-}
-
-/* With the diagnostics: every address the pages and their workers ask for,
- * once each (host and path, without the query), the first 300: the way a
- * player goes, its checks included. */
-static void requested(const char *message)
-{
-	static uint32_t seen[1024];
-	static int told;
-	const char *request = strstr(message, "\"request\":{");
-	char url[120];
-	uint32_t hash = 2166136261u;
-
-	if (!request || told >= 600)
-		return;
-	response_address(request, url, sizeof(url));
-	if (!url[0] || !strncmp(url, "data:", 5) || !strncmp(url, "blob:", 5) ||
-	    !strncmp(url, "chrome:", 7) || !strncmp(url, "chrome-extension:", 17))
-		return;
-	for (const char *c = url; *c; c++)
-		hash = (hash ^ (uint8_t)*c) * 16777619u;
-	if (!hash)
-		hash = 1;
-	for (int i = 0; i < 1024; i++) {
-		uint32_t *slot = &seen[(hash + i) % 1024];
-
-		if (*slot == hash)
-			return;
-		if (!*slot) {
-			*slot = hash;
-			break;
-		}
-	}
-	told++;
-	host_log("gx: request: %s\n", url);
-	/* What YouTube's player tells of its attestation (BotGuard), the
-	 * first 800 characters of each. */
-	if (strstr(url, "/youtubei/v1/att/")) {
-		const char *body = strstr(message, "\"postData\":\"");
-
-		if (body)
-			host_log("gx: request: its body: %.800s\n", body + 12);
-	}
-}
-
-/* With the diagnostics: what the network says to the pages, for YouTube's
- * video that stops after a minute of it: every refusal and failure, and the
- * answers of its video servers and of its checks (the player's, BotGuard's
- * attestation), the first 120 lines. */
-static void network_said(const char *message)
-{
-	static int told, videos;
-	static uint64_t first;
-	const char *status = strstr(message, "\"status\":");
-	char url[120], error[96] = "";
-	int code = status ? atoi(status + 9) : 0, wanted;
-	uint64_t now = host_now_ns();
-
-	if (!first)
-		first = now;
-	if (told >= 120)
-		return;
-	if (strstr(message, "Network.loadingFailed")) {
-		string_value(message, "errorText", error, sizeof(error));
-		if (!strcmp(error, "net::ERR_ABORTED"))
-			return;
-		told++;
-		host_log("gx: network: at %.1f s a request failed: %s\n", (now - first) / 1e9, error);
-		return;
-	}
-	response_address(message, url, sizeof(url));
-	wanted = code >= 400 ||
-		 (strstr(url, "googlevideo.com") && (code != 200 || videos++ < 10 || videos % 20 == 0)) ||
-		 strstr(url, "jnn-pa.googleapis.com") || strstr(url, "/youtubei/v1/player") ||
-		 strstr(url, "/youtubei/v1/att/") || strstr(url, "/api/jnn/");
-	if (!wanted)
-		return;
-	told++;
-	host_log("gx: network: at %.1f s %d for %s\n", (now - first) / 1e9, code, url);
 }
 
 /* With a window: pages that appear are given the script, and what they say
@@ -728,7 +596,7 @@ static void handle_window_message(const char *message)
 		if (!strstr(message, "\"type\":\"page\"")) {
 			/* A page's worker, held at its start (below): the
 			 * refusals, and it goes on. */
-			if (strstr(message, "\"type\":\"worker\"") && !cdp_test_no_script) {
+			if (strstr(message, "\"type\":\"worker\"")) {
 				static int said;
 
 				if (said++ < 3)
@@ -737,9 +605,6 @@ static void handle_window_message(const char *message)
 				snprintf(params, sizeof(params), "{\"expression\":\"%s\"}", script);
 				send_command(id, "Runtime.evaluate", params);
 			}
-			/* Its requests too, with the diagnostics (requested()). */
-			if (gx_diag && strstr(message, "\"type\":\"worker\""))
-				send_command(id, "Network.enable", "{}");
 			send_command(id, "Runtime.runIfWaitingForDebugger", "{}");
 			return;
 		}
@@ -761,24 +626,12 @@ static void handle_window_message(const char *message)
 			     "\"waitForDebuggerOnStart\":true,\"flatten\":true,"
 			     "\"filter\":[{\"type\":\"worker\",\"exclude\":false},{\"exclude\":true}]}");
 		send_command(id, "Page.setInterceptFileChooserDialog", "{\"enabled\":true}");
-		/* An experiment: the page's errors, which only come with
-		 * Runtime.enable (page_errors()). */
-		if (cdp_test_errors) {
-			send_command(id, "Runtime.enable", "{}");
-			send_command(id, "Log.enable", "{}");
-		}
-		if (gx_diag) {
+		if (gx_diag)
 			send_command(id, "Performance.enable", "{}");
-			/* For YouTube's videos that stop after a minute: what
-			 * its servers answer (network_said()). */
-			send_command(id, "Network.enable", "{}");
-		}
-		if (!cdp_test_no_script) {
-			snprintf(params, sizeof(params), "{\"source\":\"%s\"}", script);
-			send_command(id, "Page.addScriptToEvaluateOnNewDocument", params);
-			snprintf(params, sizeof(params), "{\"expression\":\"%s\"}", script);
-			send_command(id, "Runtime.evaluate", params);
-		}
+		snprintf(params, sizeof(params), "{\"source\":\"%s\"}", script);
+		send_command(id, "Page.addScriptToEvaluateOnNewDocument", params);
+		snprintf(params, sizeof(params), "{\"expression\":\"%s\"}", script);
+		send_command(id, "Runtime.evaluate", params);
 		/* A page that waits for its debugger goes on: one opened by
 		 * another (window.open) did, though it said it did not, and
 		 * with one process for all of them every page waited with it,
@@ -798,15 +651,6 @@ static void handle_window_message(const char *message)
 	} else if ((strstr(message, "\"method\":\"Page.frameNavigated\"") && !strstr(message, "\"parentId\"")) ||
 		   strstr(message, "\"method\":\"Page.domContentEventFired\"")) {
 		inject_again(message);
-	} else if (cdp_test_errors && (strstr(message, "\"method\":\"Runtime.exceptionThrown\"") ||
-				       strstr(message, "\"method\":\"Runtime.consoleAPICalled\"") ||
-				       strstr(message, "\"method\":\"Log.entryAdded\""))) {
-		page_errors(message);
-	} else if (gx_diag && strstr(message, "\"method\":\"Network.requestWillBeSent\"")) {
-		requested(message);
-	} else if (gx_diag && (strstr(message, "\"method\":\"Network.responseReceived\"") ||
-				strstr(message, "\"method\":\"Network.loadingFailed\""))) {
-		network_said(message);
 	} else if (strstr(message, "\"method\":\"Page.fileChooserOpened\"")) {
 		const char *node = strstr(message, "\"backendNodeId\":");
 
@@ -1139,7 +983,7 @@ static void cdp_thread(void *arg)
 
 			/* Pages are handed to us as they appear, once the browser
 			 * has heard that we want them. */
-			if (!page_count && !cdp_test_no_attach && waited++ % 50 == 0) {
+			if (!page_count && waited++ % 50 == 0) {
 				send_command("", "Target.setAutoAttach", "{\"autoAttach\":true,"
 					     "\"waitForDebuggerOnStart\":false,\"flatten\":true,"
 					     /* Pages only: an extension's service worker with

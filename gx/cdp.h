@@ -82,9 +82,6 @@ void cdp_file_chosen(const char *guest_path);
 extern int cdp_frames_per_second;
 /* -P: Netflix's previews are not played (the injected script). */
 extern int cdp_no_previews;
-/* Experiments (gx's -Xs, -Xa, -Xe): no script given to pages, no page
- * attached at all, the pages' errors logged. */
-extern int cdp_test_no_script, cdp_test_no_attach, cdp_test_errors;
 /* The browser's --app=<address>, if it has one: what a window opened again
  * shows (cdp_app_url), and the session ending, when none is to be. */
 extern const char *cdp_app_url;

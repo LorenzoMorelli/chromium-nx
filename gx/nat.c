@@ -668,28 +668,6 @@ static void udp_input(struct nat *nat, uint32_t remote, const uint8_t *udp, size
 			f->asked_at = f->first_asked = f->used;
 		}
 		nat->stats.dns_asked++;
-		/* With the diagnostics, the names the guest asks for, the first
-		 * 150: what a page reaches, its workers' included. */
-		if (gx_diag && size > 12) {
-			static int told;
-			char name[128];
-			size_t at = 12, n = 0;
-
-			while (at < size && udp[8 + at] && udp[8 + at] < 64 && n + udp[8 + at] + 1 < sizeof(name) &&
-			       at + 1 + udp[8 + at] <= size) {
-				size_t label = udp[8 + at];
-
-				if (n)
-					name[n++] = '.';
-				memcpy(name + n, udp + 8 + at + 1, label);
-				n += label;
-				at += 1 + label;
-			}
-			name[n] = 0;
-			if (n && told++ < 150)
-				host_log("gx: net: a name asked: %s (type %u)\n", name,
-					 at + 3 <= size ? get16(udp + 8 + at + 1) : 0);
-		}
 		if (nat->dns2) {
 			sa.sin_addr.s_addr = htonl(nat->dns2);
 			sendto(f->fd, udp + 8, size, MSG_NOSIGNAL, (struct sockaddr *)&sa, sizeof(sa));
